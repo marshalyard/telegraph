@@ -61,6 +61,15 @@ impl<'a> Check<'a> {
         }
     }
 
+    /// A name that is part of an address, and may have to name a host or a container one day.
+    pub fn short_name(&mut self, field: &str, name: &str) {
+        let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        if !(1..=63).contains(&name.len()) || !name.chars().all(valid) {
+            let problem = "a name is up to 63 lowercase letters, digits and `-`";
+            self.fail(field, problem);
+        }
+    }
+
     /// `value` with each `${NAME}` replaced by a variable and each `${file:/path}` by the contents
     /// of a file. What replaces them is not looked through again.
     pub fn text(&mut self, field: &str, value: &str) -> Option<String> {

@@ -13,6 +13,7 @@ pub mod live;
 pub mod metrics;
 pub mod process;
 pub mod server;
+pub mod tenant;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod trace;

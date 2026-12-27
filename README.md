@@ -19,6 +19,7 @@ way.
 | `process` | Waits for the signals to reload and to stop |
 | `testing` | A stationmaster for the tests of components; needs the feature `testing` |
 | `live` | Holds a value that a reload can replace while it is being read |
+| `tenant` | Names and addresses what belongs to a tenant: `shop/resize`, `/tenants/shop/functions/resize` |
 
 Only what at least two components need is here.
 
@@ -27,7 +28,7 @@ Only what at least two components need is here.
 It is not on crates.io. A component names a version by its tag:
 
 ```toml
-telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.5.0" }
+telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.6.0" }
 ```
 
 The version is below 1.0, so a new minor version may break its users. What changed is in the
