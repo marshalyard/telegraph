@@ -1,0 +1,16 @@
+name: Release
+
+# Every merge into main is tagged (ADR 8). The tag is the release: components name it to use the
+# library.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  tag:
+    name: Release
+    permissions:
+      contents: write
+    uses: marshalyard/.github/.github/workflows/tag.yml@main

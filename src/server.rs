@@ -1,0 +1,163 @@
+//! Serving HTTP: connections, limits, health and stopping.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{ALLOW, CONNECTION, CONTENT_TYPE};
+use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Semaphore};
+
+use crate::metrics;
+
+/// Every answer is held in memory whole.
+pub type Reply = Response<Full<Bytes>>;
+
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds the request line and headers, give or take what arrives at once.
+const MAX_HEAD: usize = 64 * 1024;
+
+/// Answers requests with `handle` until `stop` completes, then returns once those in progress have
+/// been answered. At most `connections` are served at once, and more wait to be accepted.
+///
+/// The task of a request is dropped if its caller leaves.
+pub async fn serve<H, A>(
+    listener: TcpListener,
+    connections: usize,
+    stop: impl Future<Output = ()>,
+    handle: H,
+) where
+    H: Fn(Request<Incoming>) -> A + Clone + Send + 'static,
+    A: Future<Output = Reply> + Send + 'static,
+{
+    let free = Arc::new(Semaphore::new(connections));
+    let (stopping, stopped) = watch::channel(false);
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        let accepted = async {
+            let permit = free.clone().acquire_owned().await;
+            (permit, listener.accept().await)
+        };
+        let (permit, accepted) = tokio::select! {
+            accepted = accepted => accepted,
+            () = &mut stop => break,
+        };
+        match accepted {
+            Ok((stream, _)) => {
+                let connection = connection(stream, stopped.clone(), handle.clone());
+                tokio::spawn(async move {
+                    connection.await;
+                    drop(permit);
+                });
+            }
+            // Such as running out of file descriptors, which may pass.
+            Err(problem) => {
+                eprintln!("warning: cannot accept a connection: {problem}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    // Closed first, so that new callers are refused rather than left waiting.
+    drop(listener);
+    let _ = stopping.send(true);
+    let all = u32::try_from(connections).unwrap_or(u32::MAX);
+    let _ = free.acquire_many(all).await;
+}
+
+async fn connection<H, A>(stream: TcpStream, mut stopping: watch::Receiver<bool>, handle: H)
+where
+    H: Fn(Request<Incoming>) -> A,
+    A: Future<Output = Reply>,
+{
+    let service = service_fn(move |request| {
+        let answer = handle(request);
+        async move { Ok::<_, Infallible>(answer.await) }
+    });
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
+        .max_buf_size(MAX_HEAD);
+    let mut connection = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
+    // An error here is the client going away or not speaking HTTP.
+    tokio::select! {
+        _ = connection.as_mut() => {}
+        _ = stopping.changed() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
+
+/// Answers `/healthz`, `/readyz` and `/metrics`, which every component has and which need no token.
+/// `None` for any other path. `ready` says why it cannot take work, if it cannot.
+pub fn operate<B>(
+    request: &Request<B>,
+    ready: impl FnOnce() -> Result<(), String>,
+    metrics: impl FnOnce() -> String,
+) -> Option<Reply> {
+    let path = request.uri().path();
+    if !matches!(path, "/healthz" | "/readyz" | "/metrics") {
+        return None;
+    }
+    if request.method() != Method::GET {
+        let answer = answer(StatusCode::METHOD_NOT_ALLOWED, "only GET is served");
+        return Some(with(answer, ALLOW, "GET"));
+    }
+    Some(match path {
+        "/healthz" => answer(StatusCode::OK, "ok"),
+        "/readyz" => match ready() {
+            Ok(()) => answer(StatusCode::OK, "ok"),
+            Err(reason) => answer(StatusCode::SERVICE_UNAVAILABLE, &reason),
+        },
+        _ => {
+            let answer = answer(StatusCode::OK, &metrics());
+            with(answer, CONTENT_TYPE, metrics::CONTENT_TYPE)
+        }
+    })
+}
+
+/// Reads a whole body of up to `limit` bytes, or gives the answer to refuse it with.
+pub async fn read(body: Incoming, limit: usize, within: Duration) -> Result<Bytes, Reply> {
+    let body = Limited::new(body, limit).collect();
+    let (status, text) = match tokio::time::timeout(within, body).await {
+        Ok(Ok(body)) => return Ok(body.to_bytes()),
+        Ok(Err(problem)) if problem.is::<LengthLimitError>() => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "the body is too large")
+        }
+        Ok(Err(_)) => (StatusCode::BAD_REQUEST, "the body could not be read"),
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "the body took too long"),
+    };
+    // The rest of the body is still on its way.
+    Err(with(answer(status, text), CONNECTION, "close"))
+}
+
+/// Whether a caller gave the right token.
+pub fn same_token(given: &[u8], expected: &str) -> bool {
+    // Every byte is compared, so timing does not show how much of a guess was right.
+    let differences = given
+        .iter()
+        .zip(expected.as_bytes())
+        .fold(0, |all, (a, b)| all | (a ^ b));
+    given.len() == expected.len() && differences == 0
+}
+
+pub fn answer(status: StatusCode, text: &str) -> Reply {
+    let mut answer = Response::new(Full::new(Bytes::copy_from_slice(text.as_bytes())));
+    *answer.status_mut() = status;
+    answer
+}
+
+pub fn with(mut answer: Reply, name: HeaderName, value: &'static str) -> Reply {
+    let value = HeaderValue::from_static(value);
+    answer.headers_mut().insert(name, value);
+    answer
+}

@@ -1,0 +1,11 @@
+//! What marshalyard's components share, so that each does the common things the same way.
+//!
+//! Only what two components need is here.
+
+pub mod client;
+pub mod config;
+pub mod live;
+pub mod metrics;
+pub mod process;
+pub mod server;
+pub mod trace;

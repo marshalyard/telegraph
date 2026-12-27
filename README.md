@@ -3,9 +3,34 @@
 Part of [marshalyard](https://github.com/marshalyard), a small modular serverless platform.
 
 The Rust library that marshalyard's components share, so that each does the common things the same
-way: reading a config file, serving HTTP, reporting metrics and traces, and stopping cleanly.
+way.
 
-> **Status: nothing is built yet.**
+| Module | What it does |
+|---|---|
+| `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets |
+| `server` | Serves HTTP with limits on connections, headers and bodies, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
+| `client` | Sends over `http` and `https`, trusting the system's certificates |
+| `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
+| `metrics` | Writes the Prometheus text format |
+| `process` | Waits for the signals to reload and to stop |
+| `live` | Holds a value that a reload can replace while it is being read |
+
+Only what at least two components need is here.
+
+## Use
+
+It is not on crates.io. A component names a version by its tag:
+
+```toml
+telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.1.0" }
+```
+
+The version is below 1.0, so a new minor version may break its users. What changed is in the
+[docs](https://marshalyard.github.io/docs/changes/telegraph.html).
+
+It needs Rust 1.89 and runs on Unix, inside a Tokio runtime.
+
+## Name
 
 Rail yards and signal boxes were joined by the telegraph line. Later, this library will also connect
 each component to [signalbox](https://marshalyard.github.io/docs/design/signalbox.html), the control

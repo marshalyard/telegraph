@@ -1,0 +1,162 @@
+use std::time::{Duration, Instant};
+
+use http::{Request, StatusCode};
+use hyper::body::Incoming;
+use telegraph::server::{answer, operate, read, same_token, serve, Reply};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+struct Running {
+    address: String,
+    stop: oneshot::Sender<()>,
+    server: JoinHandle<()>,
+}
+
+/// `/slow` takes a while, and a body may have 5 bytes and take 300 ms.
+async fn handle(request: Request<Incoming>) -> Reply {
+    if let Some(answer) = operate(&request, || Err("full".into()), || "a 1\n".into()) {
+        return answer;
+    }
+    if request.uri().path() == "/slow" {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    match read(request.into_body(), 5, Duration::from_millis(300)).await {
+        Ok(body) => answer(StatusCode::OK, std::str::from_utf8(&body).unwrap()),
+        Err(refusal) => refusal,
+    }
+}
+
+async fn start(connections: usize) -> Running {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (stop, stopped) = oneshot::channel();
+    let stopped = async {
+        let _ = stopped.await;
+    };
+    let server = tokio::spawn(serve(listener, connections, stopped, handle));
+    Running {
+        address,
+        stop,
+        server,
+    }
+}
+
+async fn open(address: &str, request: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Everything until the server closes the connection.
+async fn rest(mut stream: TcpStream) -> String {
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    text
+}
+
+async fn send(address: &str, method: &str, path: &str, more: &str) -> String {
+    let request = format!("{method} {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n{more}");
+    rest(open(address, &request).await).await
+}
+
+#[tokio::test]
+async fn health_and_metrics_are_answered() {
+    let running = start(8).await;
+    let address = running.address.as_str();
+    let health = send(address, "GET", "/healthz", "\r\n").await;
+    assert!(health.starts_with("HTTP/1.1 200 ") && health.ends_with("\r\n\r\nok"));
+    let ready = send(address, "GET", "/readyz", "\r\n").await;
+    assert!(ready.starts_with("HTTP/1.1 503 ") && ready.ends_with("\r\n\r\nfull"));
+    let metrics = send(address, "GET", "/metrics", "\r\n").await;
+    assert!(metrics.contains("content-type: text/plain; version=0.0.4\r\n"));
+    assert!(metrics.ends_with("\r\n\r\na 1\n"));
+    for path in ["/healthz", "/readyz", "/metrics"] {
+        let refused = send(address, "POST", path, "\r\n").await;
+        assert!(refused.starts_with("HTTP/1.1 405 ") && refused.contains("allow: GET\r\n"));
+    }
+}
+
+#[tokio::test]
+async fn a_body_has_a_limit_and_a_time() {
+    let running = start(8).await;
+    let address = running.address.as_str();
+    let post = |more| send(address, "POST", "/", more);
+    let whole = post("content-length: 5\r\n\r\nhello").await;
+    assert!(whole.ends_with("\r\n\r\nhello"), "{whole}");
+    // Whether or not its length is given first.
+    for large in [
+        "content-length: 6\r\n\r\nhello!",
+        "transfer-encoding: chunked\r\n\r\n6\r\nhello!\r\n0\r\n\r\n",
+    ] {
+        let answer = post(large).await;
+        assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+        assert!(answer.contains("connection: close"), "{answer}");
+    }
+    let slow = post("content-length: 5\r\n\r\nhe").await;
+    assert!(slow.starts_with("HTTP/1.1 408 "), "{slow}");
+    let broken = post("transfer-encoding: chunked\r\n\r\nnonsense\r\n").await;
+    assert!(broken.starts_with("HTTP/1.1 400 "), "{broken}");
+}
+
+#[tokio::test]
+async fn further_connections_wait_for_their_turn() {
+    let running = start(1).await;
+    let address = running.address.as_str();
+    let start = Instant::now();
+    let slow = || send(address, "GET", "/slow", "\r\n");
+    let (first, second) = tokio::join!(slow(), slow());
+    assert!(first.starts_with("HTTP/1.1 200 ") && second.starts_with("HTTP/1.1 200 "));
+    assert!(start.elapsed() >= Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn stopping_answers_what_is_in_progress_and_accepts_no_more() {
+    let running = start(8).await;
+    // Both would stay open.
+    let idle = open(&running.address, "").await;
+    let busy = open(&running.address, "GET /slow HTTP/1.1\r\nhost: x\r\n\r\n").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    running.stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(TcpStream::connect(&running.address).await.is_err());
+    assert!(!running.server.is_finished());
+    assert!(rest(busy).await.starts_with("HTTP/1.1 200 "));
+    assert_eq!(rest(idle).await, "");
+    running.server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_client_that_sends_no_request_is_disconnected() {
+    let running = start(8).await;
+    let address = running.address.as_str();
+    let start = Instant::now();
+    rest(open(address, "GET / HT").await).await;
+    let took = start.elapsed().as_secs();
+    assert!((9..15).contains(&took), "{took}");
+}
+
+#[tokio::test]
+async fn headers_have_a_limit() {
+    let running = start(8).await;
+    let mut stream = open(&running.address, "GET / HTTP/1.1\r\nhost: x\r\n").await;
+    // The connection may be gone before all is sent, or before the answer is read.
+    let large = format!("a: {}\r\n\r\n", "x".repeat(1 << 20));
+    let _ = stream.write_all(large.as_bytes()).await;
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer).await;
+    let answer = String::from_utf8(answer).unwrap();
+    assert!(
+        answer.is_empty() || answer.starts_with("HTTP/1.1 431 "),
+        "{answer}"
+    );
+}
+
+#[test]
+fn only_the_same_token_is_the_same() {
+    assert!(same_token(b"abc", "abc"));
+    for wrong in ["", "ab", "abd", "abcd", "ABC"] {
+        assert!(!same_token(wrong.as_bytes(), "abc"), "{wrong}");
+    }
+}
