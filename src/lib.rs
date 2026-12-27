@@ -2,6 +2,7 @@
 //!
 //! Only what two components need is here.
 
+pub mod access;
 pub mod client;
 pub mod config;
 pub mod connection;

@@ -7,6 +7,7 @@ way.
 
 | Module | What it does |
 |---|---|
+| `access` | Decides what a caller may do, with policies like those of AWS IAM, evaluated by Cedar |
 | `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets |
 | `server` | Serves HTTP with limits on connections, headers and bodies, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
 | `client` | Sends over `http` and `https`, trusting the system's certificates |

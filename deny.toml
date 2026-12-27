@@ -15,6 +15,10 @@ allow = [
     "Apache-2.0",
     # encoding_rs, used by the YAML parser
     "BSD-3-Clause",
+    # Cedar's way to grow the stack
+    "Apache-2.0 WITH LLVM-exception",
+    # foldhash, used by Cedar
+    "Zlib",
     # ring and rustls, used for HTTPS
     "ISC",
     # unicode-ident, used by serde's derive macros

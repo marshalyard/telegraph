@@ -12,6 +12,7 @@ publish = false
 
 [dependencies]
 bytes = "1"
+cedar-policy = { version = "4", default-features = false }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1", "client"] }
