@@ -355,6 +355,8 @@ async fn a_refused_change_leaves_the_rest_alone_and_is_tried_again() {
     feed.set(item("two", 3, "x")).unwrap();
     until("the other", || c.yard.runs() == "one=x two=x").await;
     until("the reason", || !feed.seen().refused.is_empty()).await;
+    // It saves before it reports, and only what is saved is there after a restart.
+    until("the last report", || feed.seen().revision == Some(3)).await;
     let seen = feed.seen();
     assert_eq!(seen.refused[0].id, id("one"));
     assert_eq!(seen.refused[0].reason, "no bad");
