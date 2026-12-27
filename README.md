@@ -11,6 +11,7 @@ way.
 | `server` | Serves HTTP with limits on connections, headers and bodies, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
 | `client` | Sends over `http` and `https`, trusting the system's certificates |
 | `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component |
+| `identity` | Names, private keys, and the signed tokens with which a caller proves who it is |
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |
 | `process` | Waits for the signals to reload and to stop |

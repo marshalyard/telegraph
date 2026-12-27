@@ -13,7 +13,8 @@ use http::{HeaderValue, Response, StatusCode};
 use hyper::body::{Body, Frame};
 use tokio::sync::{mpsc, watch};
 
-use super::{digest, Claim, Id, Item, Message, Refusal, Report, Times, MAX_LINE};
+use super::{digest, signed, Claim, Id, Item, Message, Refusal, Report, Times, MAX_LINE};
+use crate::identity::{Key, Name};
 use crate::server::{answer, Reply};
 
 /// How many removals are remembered. A component that missed more gets the full list.
@@ -28,6 +29,8 @@ const REMOVALS: usize = 1024;
 pub struct Feed(Arc<Shared>);
 
 struct Shared {
+    component: Name,
+    key: Arc<Key>,
     times: Times,
     state: Mutex<State>,
     /// Counts what the open connection should look at.
@@ -72,7 +75,8 @@ pub struct Seen {
 }
 
 impl Feed {
-    pub fn new(now: Claim, items: Vec<Item>, times: Times) -> Self {
+    /// `key` is the server's, and `component` is who the items are for.
+    pub fn new(component: Name, key: Arc<Key>, now: Claim, items: Vec<Item>, times: Times) -> Self {
         let state = State {
             forgotten: now.revision,
             now,
@@ -93,6 +97,8 @@ impl Feed {
             refused: Vec::new(),
         };
         Self(Arc::new(Shared {
+            component,
+            key,
             times,
             state: Mutex::new(state),
             news: watch::channel(0).0,
@@ -101,7 +107,7 @@ impl Feed {
 
     /// Adds or replaces an item. An error is one that can never be sent.
     pub fn set(&self, item: Item) -> Result<(), String> {
-        let long = line(&Message::Set(item.clone())).len();
+        let long = json(&Message::Set(item.clone())).len();
         if long > MAX_LINE {
             return Err(format!("too large: {long} bytes of {MAX_LINE}"));
         }
@@ -132,11 +138,11 @@ impl Feed {
     /// Answers [`CONNECT`](super::CONNECT), once the caller has been checked. `query` is that of the
     /// request. The connection that the component had before ends.
     pub fn connect(&self, query: Option<&str>) -> Response<Stream> {
-        let (lines, stream) = mpsc::channel(16);
+        let (to, stream) = mpsc::channel(16);
         let mut response = Response::new(Stream(stream));
-        let held = match held(query.unwrap_or_default()) {
-            Ok(held) => held,
-            Err(()) => {
+        let (nonce, held) = match asked(query.unwrap_or_default()) {
+            Some(asked) => asked,
+            None => {
                 *response.status_mut() = StatusCode::BAD_REQUEST;
                 return response;
             }
@@ -168,22 +174,27 @@ impl Feed {
         self.wake();
         let feed = self.clone();
         tokio::spawn(async move {
+            let mut lines = Lines {
+                to,
+                nonce,
+                count: 0,
+            };
             // Without the rest, the component has nothing to act on.
-            if lines.send(line(&hello)).await.is_ok() && goes_on {
-                feed.send(&lines, own, sent).await;
+            if feed.line(&mut lines, &json(&hello)).await && goes_on {
+                feed.send(lines, own, sent).await;
             }
             let mut state = feed.state();
             if state.connection == own {
                 state.connected = false;
             }
         });
-        let json = HeaderValue::from_static("application/x-ndjson");
-        response.headers_mut().insert(CONTENT_TYPE, json);
+        let lines = HeaderValue::from_static("text/plain");
+        response.headers_mut().insert(CONTENT_TYPE, lines);
         response
     }
 
     /// Sends what changed after `sent` until the component leaves or connects again.
-    async fn send(&self, lines: &mpsc::Sender<Bytes>, own: u64, mut sent: Option<u64>) {
+    async fn send(&self, mut lines: Lines, own: u64, mut sent: Option<u64>) {
         let mut news = self.0.news.subscribe();
         loop {
             news.mark_unchanged();
@@ -200,20 +211,29 @@ impl Feed {
                 messages
             };
             for message in messages {
-                if lines.send(message).await.is_err() {
+                if !self.line(&mut lines, &message).await {
                     return;
                 }
             }
             tokio::select! {
                 _ = news.changed() => {}
-                () = lines.closed() => return,
+                () = lines.to.closed() => return,
                 () = tokio::time::sleep(self.0.times.heartbeat) => {
-                    if lines.send(line(&Message::Alive {})).await.is_err() {
+                    if !self.line(&mut lines, &json(&Message::Alive {})).await {
                         return;
                     }
                 }
             }
         }
+    }
+
+    /// Signs and sends one message. `false` if the component has left.
+    async fn line(&self, lines: &mut Lines, message: &[u8]) -> bool {
+        let Shared { component, key, .. } = &*self.0;
+        let signature = key.sign(&signed(component, &lines.nonce, lines.count, message));
+        lines.count += 1;
+        let line = [signature.as_bytes(), b" ", message, b"\n"].concat();
+        lines.to.send(line.into()).await.is_ok()
     }
 
     /// Answers [`REPORT`](super::REPORT), once the caller has been checked.
@@ -288,7 +308,7 @@ impl State {
     }
 
     /// The messages that lead from `sent` to now, in the order of the changes.
-    fn after(&self, sent: Option<u64>) -> Vec<Bytes> {
+    fn after(&self, sent: Option<u64>) -> Vec<Vec<u8>> {
         let known = sent.filter(|sent| *sent >= self.forgotten);
         let mut changes: Vec<(u64, Message)> = self
             .items
@@ -305,39 +325,49 @@ impl State {
                     (revision, Message::Remove { id, revision })
                 }));
             }
-            None => lines.push(line(&Message::List {
+            None => lines.push(json(&Message::List {
                 revision: self.now.revision,
                 count: changes.len(),
             })),
         }
         changes.sort_by_key(|(revision, _)| *revision);
-        lines.extend(changes.iter().map(|(_, message)| line(message)));
+        lines.extend(changes.iter().map(|(_, message)| json(message)));
         lines
     }
 }
 
-fn line(message: &Message) -> Bytes {
+fn json(message: &Message) -> Vec<u8> {
     // Only maps with keys that are not text cannot be written, and there are none.
-    let mut line = serde_json::to_vec(message).unwrap_or_default();
-    line.push(b'\n');
-    line.into()
+    serde_json::to_vec(message).unwrap_or_default()
 }
 
-/// What a component says it holds. An identity is letters, digits and `-`, so nothing is escaped.
-fn held(query: &str) -> Result<Option<Claim>, ()> {
-    let (mut identity, mut revision) = (None, None);
+/// One connection's way to the component.
+struct Lines {
+    to: mpsc::Sender<Bytes>,
+    /// Chosen by the component, so that nothing said before can be repeated to it.
+    nonce: String,
+    count: u64,
+}
+
+/// The nonce, and what the component says it holds. An identity is letters, digits and `-`, so
+/// nothing is escaped.
+fn asked(query: &str) -> Option<(String, Option<Claim>)> {
+    let (mut nonce, mut identity, mut revision) = (None, None, None);
     for pair in query.split('&') {
         match pair.split_once('=') {
+            Some(("nonce", value)) => nonce = Some(value.to_string()),
             Some(("identity", value)) => identity = Some(value.to_string()),
-            Some(("revision", value)) => revision = Some(value.parse().map_err(|_| ())?),
+            Some(("revision", value)) => revision = Some(value.parse().ok()?),
             _ => {}
         }
     }
-    match (identity, revision) {
-        (Some(identity), Some(revision)) => Ok(Some(Claim { identity, revision })),
-        (None, None) => Ok(None),
-        _ => Err(()),
-    }
+    let held = match (identity, revision) {
+        (Some(identity), Some(revision)) => Some(Claim { identity, revision }),
+        (None, None) => None,
+        _ => return None,
+    };
+    let random = |nonce: &String| nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit());
+    Some((nonce.filter(random)?, held))
 }
 
 /// The body that never ends by itself.

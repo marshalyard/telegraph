@@ -5,6 +5,8 @@
 pub mod client;
 pub mod config;
 pub mod connection;
+mod files;
+pub mod identity;
 pub mod live;
 pub mod metrics;
 pub mod process;

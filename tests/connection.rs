@@ -1,23 +1,28 @@
 //! A server with a feed, and a component that follows it, over HTTP.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
 use http_body_util::Either;
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming};
 use serde_json::json;
 use telegraph::client::http;
 use telegraph::connection::{
-    Apply, Claim, Feed, Follower, Id, Item, Server, Status, Times, CONNECT, REPORT,
+    Apply, Claim, Feed, Follower, Id, Item, Server, Status, Stream, Times, CONNECT, REPORT,
 };
+use telegraph::identity::{take, Identity, Key, Signer, Signers, HEADER, SHORT};
 use telegraph::server::{answer, read, serve};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 const TIMES: Times = Times {
@@ -45,8 +50,57 @@ fn claim(identity: &str, revision: u64) -> Claim {
     Claim { identity, revision }
 }
 
+/// The server and the component, each with its own key.
+static STATION: LazyLock<Identity> = LazyLock::new(|| identity("stationmaster"));
+static ROUNDHOUSE: LazyLock<Identity> = LazyLock::new(|| identity("roundhouse"));
+
+fn identity(name: &str) -> Identity {
+    let folder = tempfile::tempdir().unwrap();
+    let key = Arc::new(Key::open(&folder.path().join("key")).unwrap());
+    let name = format!("stationmaster::component/{name}").parse().unwrap();
+    Identity { name, key }
+}
+
 fn feed(identity: &str, revision: u64, items: Vec<Item>) -> Feed {
-    Feed::new(claim(identity, revision), items, TIMES)
+    let (to, key) = (ROUNDHOUSE.name.clone(), STATION.key.clone());
+    Feed::new(to, key, claim(identity, revision), items, TIMES)
+}
+
+/// What a man in the middle makes of each line, given its number.
+type Change = Arc<Mutex<dyn FnMut(usize, Bytes) -> Vec<Bytes> + Send>>;
+
+/// The server's lines on their way to the component.
+struct Way {
+    from: Stream,
+    change: Option<Change>,
+    count: usize,
+    ready: Vec<Bytes>,
+}
+
+impl Body for Way {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        loop {
+            if !self.ready.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(self.ready.remove(0)))));
+            }
+            let line = match Pin::new(&mut self.from).poll_frame(context) {
+                Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap(),
+                Poll::Ready(_) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            };
+            self.ready = match &self.change {
+                Some(change) => (change.lock().unwrap())(self.count, line),
+                None => vec![line],
+            };
+            self.count += 1;
+        }
+    }
 }
 
 /// Serves the feed. Callers have to say who they are.
@@ -57,18 +111,36 @@ struct Serving {
 }
 
 async fn serving(feed: &Feed) -> Serving {
+    between(feed, None).await
+}
+
+async fn between(feed: &Feed, change: Option<Change>) -> Serving {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (stop, stopped) = oneshot::channel::<()>();
     let feed = feed.clone();
-    let handle = move |request: Request<Incoming>| {
-        let feed = feed.clone();
+    let signers = Arc::new(Signers::new([Signer {
+        name: ROUNDHOUSE.name.clone(),
+        key: ROUNDHOUSE.key.public().clone(),
+        speaks_for: Vec::new(),
+        longest: SHORT,
+    }]));
+    let handle = move |mut request: Request<Incoming>| {
+        let (feed, signers, change) = (feed.clone(), signers.clone(), change.clone());
         async move {
-            if request.headers().get("who").is_none_or(|who| who != "me") {
+            let token = take(request.headers_mut(), false).unwrap_or_default();
+            if signers.check(&token, &STATION.name).is_err() {
                 return answer(StatusCode::UNAUTHORIZED, "who?").map(Either::Left);
             }
             match request.uri().path() {
-                CONNECT => feed.connect(request.uri().query()).map(Either::Right),
+                CONNECT => feed.connect(request.uri().query()).map(|from| {
+                    Either::Right(Way {
+                        from,
+                        change,
+                        count: 0,
+                        ready: Vec::new(),
+                    })
+                }),
                 REPORT => {
                     let body = read(request.into_body(), 1 << 20, Duration::from_secs(1)).await;
                     let reply = match body {
@@ -164,9 +236,9 @@ async fn component(address: &str, folder: &Path, yard: Yard) -> Component {
     let server = Server {
         url: format!("http://{address}").parse().unwrap(),
         client: http(false).unwrap().0,
-        sign: Box::new(|| {
-            HeaderMap::from_iter([("who".parse().unwrap(), HeaderValue::from_static("me"))])
-        }),
+        identity: ROUNDHOUSE.clone(),
+        name: STATION.name.clone(),
+        key: STATION.key.public().clone(),
         times: TIMES,
     };
     let follower = Follower::open(server, folder.join("items.json"), yard.clone());
@@ -436,31 +508,122 @@ async fn a_connection_can_break_anywhere() {
 
 #[tokio::test]
 async fn a_silent_server_is_left() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
     let folder = tempfile::tempdir().unwrap();
-    let _c = component(&address, folder.path(), Yard::default()).await;
-    let mut open = Vec::new();
+    let feed = feed("a", 0, Vec::new());
+    let (greeted, mut greetings) = mpsc::unbounded_channel();
+    let silent: Change = Arc::new(Mutex::new(move |number, line| {
+        if number > 0 {
+            return Vec::new();
+        }
+        greeted.send(()).unwrap();
+        vec![line]
+    }));
+    let server = between(&feed, Some(silent)).await;
+    let _c = component(&server.address, folder.path(), Yard::default()).await;
     for _ in 0..2 {
-        let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
-        let (mut stream, _) = accepted.expect("it stays").unwrap();
-        let mut head = [0; 1024];
-        let _ = stream.read(&mut head).await.unwrap();
-        let hello = "{\"hello\":{\"identity\":\"a\",\"revision\":0}}\n";
-        let length = hello.len();
-        let answer = format!(
-            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{length:x}\r\n{hello}\r\n"
-        );
-        stream.write_all(answer.as_bytes()).await.unwrap();
-        // Kept open, and nothing more is said.
-        open.push(stream);
+        let greeting = tokio::time::timeout(Duration::from_secs(5), greetings.recv()).await;
+        greeting.expect("it stays").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn nobody_in_between_can_change_what_is_sent() {
+    let replace = |line: Bytes, from: &str, to: &str| {
+        let text = String::from_utf8(line.to_vec()).unwrap();
+        Bytes::from(text.replace(from, to))
+    };
+    let mut kept: Vec<Bytes> = Vec::new();
+    let mut held: Option<Bytes> = None;
+    // Lines 0 and 1 are the greeting and the head of the list, 2 and 3 the items, then heartbeats.
+    let changes: Vec<(&str, Change)> = vec![
+        (
+            "another content",
+            Arc::new(Mutex::new(move |_, line| {
+                vec![replace(line, r#""spec":"x""#, r#""spec":"z""#)]
+            })),
+        ),
+        (
+            "a shorter list",
+            Arc::new(Mutex::new(move |number, line| match number {
+                1 => vec![replace(line, r#""count":2"#, r#""count":1"#)],
+                _ => vec![line],
+            })),
+        ),
+        (
+            "a line left out",
+            Arc::new(Mutex::new(|number, line| match number {
+                2 => vec![],
+                _ => vec![line],
+            })),
+        ),
+        (
+            "a line repeated",
+            Arc::new(Mutex::new(|number, line: Bytes| match number {
+                2 => vec![line.clone(), line],
+                _ => vec![line],
+            })),
+        ),
+        (
+            "another order",
+            Arc::new(Mutex::new(move |number, line| match number {
+                2 => {
+                    held = Some(line);
+                    vec![]
+                }
+                3 => vec![line, held.take().unwrap()],
+                _ => vec![line],
+            })),
+        ),
+        (
+            "an earlier conversation",
+            Arc::new(Mutex::new(move |number, line: Bytes| {
+                if kept.len() < 4 {
+                    // Nothing gets through the first time.
+                    kept.push(line);
+                    return vec![Bytes::from("x y\n")];
+                }
+                kept.get(number).cloned().into_iter().collect()
+            })),
+        ),
+    ];
+    for (what, change) in changes {
+        let folder = tempfile::tempdir().unwrap();
+        let feed = feed("a", 2, vec![item("one", 1, "x"), item("two", 2, "x")]);
+        let server = between(&feed, Some(change)).await;
+        let c = component(&server.address, folder.path(), Yard::default()).await;
+        a_while().await;
+        assert_eq!(c.yard.runs(), "", "{what}");
+        assert_eq!(c.status.borrow().revision, None, "{what}");
+        let problem = c.status.borrow().problem.clone().unwrap();
+        assert!(problem.contains("did not sign"), "{what}: {problem}");
+    }
+}
+
+#[tokio::test]
+async fn items_for_another_component_or_from_another_server_are_not_taken() {
+    let other = identity("other");
+    let items = || vec![item("one", 1, "x")];
+    let (now, name, key) = (claim("a", 1), ROUNDHOUSE.name.clone(), STATION.key.clone());
+    for feed in [
+        Feed::new(other.name.clone(), key, now.clone(), items(), TIMES),
+        Feed::new(name, other.key.clone(), now, items(), TIMES),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let server = serving(&feed).await;
+        let c = component(&server.address, folder.path(), Yard::default()).await;
+        until("a reason", || c.status.borrow().problem.is_some()).await;
+        a_while().await;
+        assert_eq!(c.yard.runs(), "");
     }
 }
 
 /// A caller that only listens, and never reports.
 async fn listen(address: &str) -> TcpStream {
     let mut stream = TcpStream::connect(address).await.unwrap();
-    let request = format!("GET {CONNECT} HTTP/1.1\r\nhost: x\r\nwho: me\r\n\r\n");
+    let token = ROUNDHOUSE.token(&ROUNDHOUSE.name, &[&STATION.name], SHORT);
+    let nonce = "0".repeat(32);
+    let request =
+        format!("GET {CONNECT}?nonce={nonce} HTTP/1.1\r\nhost: x\r\n{HEADER}: {token}\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut head = [0; 512];
     assert!(stream.read(&mut head).await.unwrap() > 0);
@@ -506,15 +669,24 @@ async fn mistakes_are_reported() {
     let large = feed.set(item("one", 6, &"x".repeat(1 << 20))).unwrap_err();
     assert!(large.starts_with("too large"), "{large}");
     assert_eq!(feed.report(b"{}").status(), StatusCode::BAD_REQUEST);
-    let half = feed.connect(Some("identity=a"));
-    assert_eq!(half.status(), StatusCode::BAD_REQUEST);
+    let nonce = "0".repeat(32);
+    for query in [
+        String::new(),
+        "nonce=1".into(),
+        format!("nonce={nonce}&identity=a"),
+    ] {
+        let half = feed.connect(Some(&query));
+        assert_eq!(half.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
 
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("items.json"), "{").unwrap();
     let server = Server {
         url: "http://127.0.0.1:1".parse().unwrap(),
         client: http(false).unwrap().0,
-        sign: Box::new(HeaderMap::new),
+        identity: ROUNDHOUSE.clone(),
+        name: STATION.name.clone(),
+        key: STATION.key.public().clone(),
         times: TIMES,
     };
     let opened = Follower::open(server, folder.path().join("items.json"), Yard::default()).await;

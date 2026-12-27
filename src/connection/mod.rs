@@ -4,8 +4,13 @@
 //! The component connects and listens, with a [`Follower`]; the server has a [`Feed`] for each
 //! component. The [design](https://marshalyard.github.io/docs/design/signalbox.html) says why.
 //!
-//! `GET /v1/connect?identity=...&revision=...` says what the component has. The answer never ends,
-//! and has a JSON message on each line. `POST /v1/report` says what became of it.
+//! `GET /v1/connect?nonce=...&identity=...&revision=...` says what the component has. The answer
+//! never ends, and has a signature and a JSON message on each line. `POST /v1/report` says what became
+//! of it.
+//!
+//! Each signature covers the component, the nonce, the number of the line and the message, so that
+//! nobody in between can change, repeat, leave out or reorder anything. What is sent can be read
+//! without TLS, though.
 
 mod feed;
 mod follow;
@@ -14,6 +19,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::identity::Name;
 
 pub use feed::{Feed, Seen, Stream};
 pub use follow::{Apply, Follower, Server, Status};
@@ -114,6 +121,13 @@ impl Default for Times {
             reconnect: (Duration::from_secs(1), Duration::from_secs(60)),
         }
     }
+}
+
+/// What the signature of a line covers. No part before the message can contain a line break.
+fn signed(component: &Name, nonce: &str, number: u64, message: &[u8]) -> Vec<u8> {
+    let mut all = format!("marshalyard-feed\n{component}\n{nonce}\n{number}\n").into_bytes();
+    all.extend_from_slice(message);
+    all
 }
 
 /// Differs when the items differ. It finds mistakes, not forgeries: this is FNV-1a.

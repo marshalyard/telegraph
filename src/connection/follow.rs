@@ -1,28 +1,34 @@
 //! The component's end.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::future::Future;
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::header::CONTENT_TYPE;
-use http::{HeaderMap, HeaderValue, Method, Request, Response, Uri};
+use http::{HeaderValue, Method, Request, Response, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::{sleep_until, timeout, Instant};
 
-use super::{digest, Claim, Id, Item, Message, Refusal, Report, Times, CONNECT, MAX_LINE, REPORT};
+use super::{
+    digest, signed, Claim, Id, Item, Message, Refusal, Report, Times, CONNECT, MAX_LINE, REPORT,
+};
 use crate::client::{self, Http};
+use crate::files;
+use crate::identity::{unguessable, Identity, Name, PublicKey};
 use crate::trace::random;
 
 /// For the server to answer; what follows a connection's head may take forever.
 const ANSWER: Duration = Duration::from_secs(10);
+
+/// More than a signature and a space take.
+const SIGNATURE: usize = 100;
 
 /// What a component does with its items. A change that is refused, with a reason, must leave what was
 /// there before as it is. It is tried again from time to time, as the reason may pass.
@@ -36,8 +42,11 @@ pub struct Server {
     /// Such as `https://signalbox:8070`.
     pub url: Uri,
     pub client: Http,
-    /// Makes the headers that say who this is, for each request.
-    pub sign: Box<dyn Fn() -> HeaderMap + Send + Sync>,
+    /// Who this component is.
+    pub identity: Identity,
+    /// Who the server is, and the key that it signs with.
+    pub name: Name,
+    pub key: PublicKey,
     pub times: Times,
 }
 
@@ -173,9 +182,14 @@ impl<A: Apply> Follower<A> {
     ) -> Result<std::convert::Infallible, String> {
         let times = self.server.times;
         self.save().await?;
+        let nonce = unguessable()?;
         let mut lines = Lines {
-            body: self.connect().await?.into_body(),
+            body: self.connect(&nonce).await?.into_body(),
             read: BytesMut::new(),
+            component: self.server.identity.name.clone(),
+            key: self.server.key.clone(),
+            nonce,
+            count: 0,
         };
         let hello = timeout(times.silence, lines.next()).await;
         let Message::Hello { server, replaces } = hello.map_err(|_| "no greeting")?? else {
@@ -373,7 +387,7 @@ impl<A: Apply> Follower<A> {
         };
         let text = serde_json::to_vec(&saved).map_err(|problem| problem.to_string())?;
         let path = self.path.clone();
-        let written = tokio::task::spawn_blocking(move || write(&path, &text)).await;
+        let written = tokio::task::spawn_blocking(move || files::write(&path, &text)).await;
         written
             .map_err(io::Error::other)
             .and_then(|result| result)
@@ -382,12 +396,12 @@ impl<A: Apply> Follower<A> {
         Ok(())
     }
 
-    async fn connect(&self) -> Result<Response<Incoming>, String> {
+    async fn connect(&self, nonce: &str) -> Result<Response<Incoming>, String> {
         let query = self.from.as_ref().map_or(String::new(), |held| {
-            format!("?identity={}&revision={}", held.identity, held.revision)
+            format!("&identity={}&revision={}", held.identity, held.revision)
         });
-        self.send(Method::GET, &format!("{CONNECT}{query}"), Bytes::new())
-            .await
+        let path = format!("{CONNECT}?nonce={nonce}{query}");
+        self.send(Method::GET, &path, Bytes::new()).await
     }
 
     async fn report(&self) -> Result<(), String> {
@@ -419,7 +433,7 @@ impl<A: Apply> Follower<A> {
         let uri = format!("{}{path}", base.trim_end_matches('/'));
         let mut request = Request::new(Full::new(body));
         *request.uri_mut() = uri.parse().map_err(|_| "the address is not valid")?;
-        *request.headers_mut() = (self.server.sign)();
+        *request.headers_mut() = self.server.identity.headers(&self.server.name);
         if method == Method::POST {
             let json = HeaderValue::from_static("application/json");
             request.headers_mut().insert(CONTENT_TYPE, json);
@@ -449,6 +463,10 @@ impl Held {
 struct Lines {
     body: Incoming,
     read: BytesMut,
+    component: Name,
+    key: PublicKey,
+    nonce: String,
+    count: u64,
 }
 
 impl Lines {
@@ -456,14 +474,26 @@ impl Lines {
         self.read.contains(&b'\n')
     }
 
+    fn message(&mut self, line: &[u8]) -> Result<Message, String> {
+        let wrong = "it sent something that its key did not sign; is the public key right?";
+        let space = line.iter().position(|&byte| byte == b' ').ok_or(wrong)?;
+        let (signature, message) = (&line[..space], &line[space + 1..]);
+        let signature = std::str::from_utf8(signature).map_err(|_| wrong)?;
+        let content = signed(&self.component, &self.nonce, self.count, message);
+        if !self.key.signed(&content, signature) {
+            return Err(wrong.into());
+        }
+        self.count += 1;
+        serde_json::from_slice(message).map_err(|_| "it sent an unknown message".into())
+    }
+
     async fn next(&mut self) -> Result<Message, String> {
         loop {
             if let Some(end) = self.read.iter().position(|&byte| byte == b'\n') {
                 let line = self.read.split_to(end + 1);
-                return serde_json::from_slice(&line)
-                    .map_err(|_| "it sent something that is not a message".into());
+                return self.message(&line[..end]);
             }
-            if self.read.len() > MAX_LINE {
+            if self.read.len() > MAX_LINE + SIGNATURE {
                 return Err("it sent a message that is too long".into());
             }
             match self.body.frame().await {
@@ -490,20 +520,4 @@ fn load(path: &Path) -> io::Result<Saved> {
         Err(problem) if problem.kind() == io::ErrorKind::NotFound => Ok(Saved::default()),
         Err(problem) => Err(problem),
     }
-}
-
-/// Replaces the file as a whole, so that a crash leaves the old one or the new one.
-fn write(path: &Path, text: &[u8]) -> io::Result<()> {
-    let new = path.with_extension("new");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&new)?;
-    file.write_all(text)?;
-    file.sync_all()?;
-    fs::rename(&new, path)?;
-    let folder = path.parent().filter(|folder| *folder != Path::new(""));
-    File::open(folder.unwrap_or(Path::new(".")))?.sync_all()
 }
