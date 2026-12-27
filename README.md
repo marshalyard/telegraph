@@ -10,6 +10,7 @@ way.
 | `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets |
 | `server` | Serves HTTP with limits on connections, headers and bodies, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
 | `client` | Sends over `http` and `https`, trusting the system's certificates |
+| `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component |
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |
 | `process` | Waits for the signals to reload and to stop |
@@ -32,9 +33,9 @@ It needs Rust 1.89 and runs on Unix, inside a Tokio runtime.
 
 ## Name
 
-Rail yards and signal boxes were joined by the telegraph line. Later, this library will also connect
-each component to [signalbox](https://marshalyard.github.io/docs/design/signalbox.html), the control
-plane.
+Rail yards and signal boxes were joined by the telegraph line. This library's `connection` will join
+components to [stationmaster](https://marshalyard.github.io/docs/design/stationmaster.html), and later
+to [signalbox](https://marshalyard.github.io/docs/design/signalbox.html).
 
 ## License
 

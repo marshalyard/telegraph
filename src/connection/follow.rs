@@ -1,0 +1,509 @@
+//! The component's end.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use http::header::CONTENT_TYPE;
+use http::{HeaderMap, HeaderValue, Method, Request, Response, Uri};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::time::{sleep_until, timeout, Instant};
+
+use super::{digest, Claim, Id, Item, Message, Refusal, Report, Times, CONNECT, MAX_LINE, REPORT};
+use crate::client::{self, Http};
+use crate::trace::random;
+
+/// For the server to answer; what follows a connection's head may take forever.
+const ANSWER: Duration = Duration::from_secs(10);
+
+/// What a component does with its items. A change that is refused, with a reason, must leave what was
+/// there before as it is. It is tried again from time to time, as the reason may pass.
+pub trait Apply: Send {
+    fn set(&mut self, item: &Item) -> impl Future<Output = Result<(), String>> + Send;
+    fn remove(&mut self, id: &Id) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// The server to follow.
+pub struct Server {
+    /// Such as `https://signalbox:8070`.
+    pub url: Uri,
+    pub client: Http,
+    /// Makes the headers that say who this is, for each request.
+    pub sign: Box<dyn Fn() -> HeaderMap + Send + Sync>,
+    pub times: Times,
+}
+
+/// How the connection is doing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub connected: bool,
+    /// Up to where the items are known. `None` if this component never had any from a server.
+    pub revision: Option<u64>,
+    pub refused: usize,
+    /// Why it is not connected.
+    pub problem: Option<String>,
+}
+
+/// Holds the items of a component, on disk too, and keeps them the same as the server's.
+pub struct Follower<A> {
+    server: Server,
+    path: PathBuf,
+    apply: A,
+    from: Option<Claim>,
+    items: BTreeMap<Id, Held>,
+    /// Whether the file is behind.
+    unsaved: bool,
+    refused: BTreeMap<Id, String>,
+    retry_at: Instant,
+    status: watch::Sender<Status>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    from: Option<Claim>,
+    items: Vec<Held>,
+}
+
+/// `running` differs from `wanted` while the component refuses the change.
+#[derive(Clone, Serialize, Deserialize)]
+struct Held {
+    /// `None` when it should be removed.
+    wanted: Option<Item>,
+    running: Option<Item>,
+}
+
+impl<A: Apply> Follower<A> {
+    /// Applies the items saved at `path`, without waiting for the server. The file is made if there is
+    /// none, and is only readable by this user, as items can hold secrets.
+    pub async fn open(server: Server, path: PathBuf, apply: A) -> io::Result<Self> {
+        let saved = load(&path)?;
+        let mut follower = Self {
+            retry_at: Instant::now() + server.times.retry,
+            server,
+            path,
+            apply,
+            from: saved.from,
+            items: BTreeMap::new(),
+            unsaved: false,
+            refused: BTreeMap::new(),
+            status: watch::channel(Status::default()).0,
+        };
+        for held in saved.items {
+            follower.start(held).await;
+        }
+        follower.tell(None);
+        Ok(follower)
+    }
+
+    /// Applies a saved item. Nothing runs yet, whatever ran before.
+    async fn start(&mut self, held: Held) {
+        let Some(id) = held.id() else { return };
+        self.change(id.clone(), held.wanted.clone()).await;
+        let runs = |held: &Held| held.running.is_some();
+        if self.items.get(&id).is_some_and(runs) {
+            return;
+        }
+        // It was refused, or is being removed: go on with what there was.
+        let Some(before) = held.running else { return };
+        match self.apply.set(&before).await {
+            Ok(()) => {
+                let wanted = held.wanted;
+                let removing = wanted.is_none();
+                let running = Some(before);
+                self.items.insert(id.clone(), Held { wanted, running });
+                if removing {
+                    self.change(id, None).await;
+                }
+            }
+            Err(reason) => self.refuse(&id, reason),
+        }
+    }
+
+    pub fn status(&self) -> watch::Receiver<Status> {
+        self.status.subscribe()
+    }
+
+    /// Follows the server until dropped.
+    pub async fn run(mut self) {
+        let (first, most) = self.server.times.reconnect;
+        let mut wait = first;
+        loop {
+            let mut connected = false;
+            let problem = self.follow(&mut connected).await;
+            if connected {
+                wait = first;
+            }
+            if self.status.borrow().problem.as_ref() != Some(&problem) {
+                eprintln!("warning: not connected to {}: {problem}", self.server.url);
+            }
+            self.tell(Some(problem));
+            // Between half and all of it, so that components do not all return at once.
+            let part = (random() >> 11) as f64 / (1u64 << 53) as f64;
+            let again = Instant::now() + wait.mul_f64(0.5 + part / 2.0);
+            // Refusals can pass while the server is away.
+            while Instant::now() < again {
+                sleep_until(again.min(self.retry_at)).await;
+                if Instant::now() >= self.retry_at {
+                    self.retry().await;
+                }
+            }
+            wait = most.min(wait * 2);
+        }
+    }
+
+    /// One connection, until something goes wrong.
+    async fn follow(&mut self, connected: &mut bool) -> String {
+        match self.connection(connected).await {
+            Ok(never) => match never {},
+            Err(problem) => problem,
+        }
+    }
+
+    async fn connection(
+        &mut self,
+        connected: &mut bool,
+    ) -> Result<std::convert::Infallible, String> {
+        let times = self.server.times;
+        self.save().await?;
+        let mut lines = Lines {
+            body: self.connect().await?.into_body(),
+            read: BytesMut::new(),
+        };
+        let hello = timeout(times.silence, lines.next()).await;
+        let Message::Hello { server, replaces } = hello.map_err(|_| "no greeting")?? else {
+            return Err("it did not greet first".into());
+        };
+        self.check(&server, replaces.as_ref())?;
+        *connected = true;
+        eprintln!("connected to {}", self.server.url);
+        self.status.send_modify(|status| {
+            status.connected = true;
+            status.problem = None;
+        });
+        // The number of the revision, and the items still to come.
+        let mut list: Option<(u64, usize, Vec<Item>)> = None;
+        // A server that replaces another must begin with all of its items.
+        let mut only_list = self
+            .from
+            .as_ref()
+            .is_none_or(|held| held.identity != server.identity || held.revision > server.revision);
+        let mut heard = Instant::now();
+        let mut report = Instant::now();
+        loop {
+            // Saving and reporting wait until all that has arrived is dealt with.
+            let more = lines.has_one();
+            if !more && list.is_none() && !only_list && Instant::now() >= report {
+                self.save().await?;
+                self.report().await?;
+                report = Instant::now() + times.heartbeat;
+            }
+            let message = tokio::select! {
+                biased;
+                message = lines.next() => message?,
+                () = sleep_until(heard + times.silence) => return Err("it went silent".into()),
+                () = sleep_until(report), if list.is_none() && !only_list => continue,
+                () = sleep_until(self.retry_at) => {
+                    if self.retry().await {
+                        report = Instant::now();
+                    }
+                    continue;
+                }
+            };
+            heard = Instant::now();
+            match message {
+                Message::Alive {} => continue,
+                Message::List { revision, count } if list.is_none() => {
+                    list = Some((revision, count, Vec::new()));
+                }
+                Message::Set(item) => match &mut list {
+                    Some((_, _, items)) => items.push(item),
+                    None if !only_list => {
+                        let revision = item.revision;
+                        self.change(item.id.clone(), Some(item)).await;
+                        self.reached(&server, revision);
+                    }
+                    None => return Err("it sent a change before the full list".into()),
+                },
+                Message::Remove { id, revision } if list.is_none() && !only_list => {
+                    self.change(id, None).await;
+                    self.reached(&server, revision);
+                }
+                _ => return Err("it sent a message out of order".into()),
+            }
+            if let Some((revision, _, items)) = list.take_if(|(_, count, all)| all.len() == *count)
+            {
+                self.replace(items).await;
+                self.reached(&server, revision);
+                only_list = false;
+            }
+            // Applying may have taken long, which is not the server's silence.
+            heard = Instant::now();
+            report = Instant::now();
+        }
+    }
+
+    /// Whether what this server has follows from what is held here. If not, nothing may change: it
+    /// may have lost its data, and would have everything removed.
+    fn check(&self, server: &Claim, replaces: Option<&Claim>) -> Result<(), String> {
+        let safe = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        if server.identity.is_empty() || !server.identity.chars().all(safe) {
+            return Err("its identity has characters other than letters, digits and -".into());
+        }
+        let Some(held) = &self.from else {
+            return Ok(());
+        };
+        if replaces == Some(held) {
+            eprintln!("an operator accepted another state of the server");
+            return Ok(());
+        }
+        if held.identity != server.identity {
+            return Err(
+                "it has another identity than before, so nothing is changed; \
+                        if that is right, accept it there"
+                    .into(),
+            );
+        }
+        if held.revision > server.revision {
+            return Err(format!(
+                "it is at revision {}, before {} here, so nothing is changed; \
+                 if that is right, accept it there",
+                server.revision, held.revision
+            ));
+        }
+        Ok(())
+    }
+
+    /// Makes the items those of a full list.
+    async fn replace(&mut self, items: Vec<Item>) {
+        let listed: BTreeSet<Id> = items.iter().map(|item| item.id.clone()).collect();
+        let held: Vec<Id> = self.items.keys().cloned().collect();
+        for item in items {
+            self.change(item.id.clone(), Some(item)).await;
+        }
+        for id in held.into_iter().filter(|id| !listed.contains(id)) {
+            self.change(id, None).await;
+        }
+    }
+
+    async fn change(&mut self, id: Id, wanted: Option<Item>) {
+        self.unsaved = true;
+        let running = self.items.remove(&id).and_then(|held| held.running);
+        let mut held = Held { wanted, running };
+        self.settle(&id, &mut held).await;
+        if held.id().is_some() {
+            self.items.insert(id, held);
+        }
+    }
+
+    /// Makes what runs what is wanted, unless the component refuses.
+    async fn settle(&mut self, id: &Id, held: &mut Held) {
+        let result = match (&held.wanted, &held.running) {
+            (Some(wanted), Some(running)) if wanted.spec == running.spec => Ok(()),
+            (Some(wanted), _) => self.apply.set(wanted).await,
+            (None, Some(_)) => self.apply.remove(id).await,
+            (None, None) => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                self.refused.remove(id);
+                held.running = held.wanted.clone();
+            }
+            Err(reason) => self.refuse(id, reason),
+        }
+    }
+
+    fn refuse(&mut self, id: &Id, reason: String) {
+        if self.refused.get(id) != Some(&reason) {
+            eprintln!("warning: {} {} was refused: {reason}", id.kind, id.name);
+            self.refused.insert(id.clone(), reason);
+        }
+    }
+
+    /// Tries what was refused again. `true` if there is something new to report.
+    async fn retry(&mut self) -> bool {
+        let before = self.refused.clone();
+        for id in before.keys() {
+            let wanted = self.items.get(id).and_then(|held| held.wanted.clone());
+            self.change(id.clone(), wanted).await;
+        }
+        self.retry_at = Instant::now() + self.server.times.retry;
+        self.tell_items();
+        self.refused != before
+    }
+
+    fn reached(&mut self, server: &Claim, revision: u64) {
+        self.unsaved = true;
+        self.from = Some(Claim {
+            identity: server.identity.clone(),
+            revision,
+        });
+        self.tell_items();
+    }
+
+    fn tell(&self, problem: Option<String>) {
+        self.status.send_modify(|status| {
+            status.connected = false;
+            status.problem = problem;
+        });
+        self.tell_items();
+    }
+
+    fn tell_items(&self) {
+        self.status.send_modify(|status| {
+            status.revision = self.from.as_ref().map(|from| from.revision);
+            status.refused = self.refused.len();
+        });
+    }
+
+    async fn save(&mut self) -> Result<(), String> {
+        if !self.unsaved {
+            return Ok(());
+        }
+        let saved = Saved {
+            from: self.from.clone(),
+            items: self.items.values().cloned().collect(),
+        };
+        let text = serde_json::to_vec(&saved).map_err(|problem| problem.to_string())?;
+        let path = self.path.clone();
+        let written = tokio::task::spawn_blocking(move || write(&path, &text)).await;
+        written
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(|problem| format!("cannot save {}: {problem}", self.path.display()))?;
+        self.unsaved = false;
+        Ok(())
+    }
+
+    async fn connect(&self) -> Result<Response<Incoming>, String> {
+        let query = self.from.as_ref().map_or(String::new(), |held| {
+            format!("?identity={}&revision={}", held.identity, held.revision)
+        });
+        self.send(Method::GET, &format!("{CONNECT}{query}"), Bytes::new())
+            .await
+    }
+
+    async fn report(&self) -> Result<(), String> {
+        let Some(held) = self.from.clone() else {
+            return Ok(());
+        };
+        let wanted = self.items.values().filter_map(|held| held.wanted.as_ref());
+        let refused = self.refused.iter().map(|(id, reason)| Refusal {
+            id: id.clone(),
+            reason: reason.clone(),
+        });
+        let report = Report {
+            held,
+            digest: digest(wanted),
+            refused: refused.collect(),
+        };
+        let body = serde_json::to_vec(&report).map_err(|problem| problem.to_string())?;
+        self.send(Method::POST, REPORT, body.into()).await?;
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> Result<Response<Incoming>, String> {
+        let base = self.server.url.to_string();
+        let uri = format!("{}{path}", base.trim_end_matches('/'));
+        let mut request = Request::new(Full::new(body));
+        *request.uri_mut() = uri.parse().map_err(|_| "the address is not valid")?;
+        *request.headers_mut() = (self.server.sign)();
+        if method == Method::POST {
+            let json = HeaderValue::from_static("application/json");
+            request.headers_mut().insert(CONTENT_TYPE, json);
+        }
+        *request.method_mut() = method;
+        let response = timeout(ANSWER, self.server.client.request(request))
+            .await
+            .map_err(|_| "it did not answer in time")?
+            .map_err(|problem| client::describe(&problem))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(response)
+        } else {
+            Err(format!("it answered {}", status.as_u16()))
+        }
+    }
+}
+
+impl Held {
+    fn id(&self) -> Option<Id> {
+        let item = self.wanted.as_ref().or(self.running.as_ref());
+        item.map(|item| item.id.clone())
+    }
+}
+
+/// Splits the answer into messages. Dropping `next` loses nothing.
+struct Lines {
+    body: Incoming,
+    read: BytesMut,
+}
+
+impl Lines {
+    fn has_one(&self) -> bool {
+        self.read.contains(&b'\n')
+    }
+
+    async fn next(&mut self) -> Result<Message, String> {
+        loop {
+            if let Some(end) = self.read.iter().position(|&byte| byte == b'\n') {
+                let line = self.read.split_to(end + 1);
+                return serde_json::from_slice(&line)
+                    .map_err(|_| "it sent something that is not a message".into());
+            }
+            if self.read.len() > MAX_LINE {
+                return Err("it sent a message that is too long".into());
+            }
+            match self.body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        self.read.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(problem)) => return Err(client::describe(&problem)),
+                None => return Err("it ended the connection".into()),
+            }
+        }
+    }
+}
+
+fn load(path: &Path) -> io::Result<Saved> {
+    match fs::read(path) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|problem| {
+            let path = path.display();
+            io::Error::other(format!(
+                "{path} is damaged ({problem}); without it, everything is fetched again"
+            ))
+        }),
+        Err(problem) if problem.kind() == io::ErrorKind::NotFound => Ok(Saved::default()),
+        Err(problem) => Err(problem),
+    }
+}
+
+/// Replaces the file as a whole, so that a crash leaves the old one or the new one.
+fn write(path: &Path, text: &[u8]) -> io::Result<()> {
+    let new = path.with_extension("new");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&new)?;
+    file.write_all(text)?;
+    file.sync_all()?;
+    fs::rename(&new, path)?;
+    let folder = path.parent().filter(|folder| *folder != Path::new(""));
+    File::open(folder.unwrap_or(Path::new(".")))?.sync_all()
+}

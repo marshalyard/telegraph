@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http::header::{ALLOW, CONNECTION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -21,6 +21,8 @@ use crate::metrics;
 /// Every answer is held in memory whole.
 pub type Reply = Response<Full<Bytes>>;
 
+type Problem = Box<dyn std::error::Error + Send + Sync>;
+
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds the request line and headers, give or take what arrives at once.
 const MAX_HEAD: usize = 64 * 1024;
@@ -28,15 +30,17 @@ const MAX_HEAD: usize = 64 * 1024;
 /// Answers requests with `handle` until `stop` completes, then returns once those in progress have
 /// been answered. At most `connections` are served at once, and more wait to be accepted.
 ///
-/// The task of a request is dropped if its caller leaves.
-pub async fn serve<H, A>(
+/// The task of a request is dropped if its caller leaves. An answer that is sent bit by bit counts as
+/// in progress until its end, so it has to be ended when stopping.
+pub async fn serve<H, A, B>(
     listener: TcpListener,
     connections: usize,
     stop: impl Future<Output = ()>,
     handle: H,
 ) where
     H: Fn(Request<Incoming>) -> A + Clone + Send + 'static,
-    A: Future<Output = Reply> + Send + 'static,
+    A: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes, Error: Into<Problem>> + Send + 'static,
 {
     let free = Arc::new(Semaphore::new(connections));
     let (stopping, stopped) = watch::channel(false);
@@ -72,10 +76,11 @@ pub async fn serve<H, A>(
     let _ = free.acquire_many(all).await;
 }
 
-async fn connection<H, A>(stream: TcpStream, mut stopping: watch::Receiver<bool>, handle: H)
+async fn connection<H, A, B>(stream: TcpStream, mut stopping: watch::Receiver<bool>, handle: H)
 where
     H: Fn(Request<Incoming>) -> A,
-    A: Future<Output = Reply>,
+    A: Future<Output = Response<B>>,
+    B: Body<Data = Bytes, Error: Into<Problem>> + 'static,
 {
     let service = service_fn(move |request| {
         let answer = handle(request);

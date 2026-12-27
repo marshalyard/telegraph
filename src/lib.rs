@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod config;
+pub mod connection;
 pub mod live;
 pub mod metrics;
 pub mod process;

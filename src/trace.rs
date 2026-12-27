@@ -91,7 +91,7 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 
 /// Not meant to be unguessable: from the operating system's randomness through the standard
 /// library.
-fn random() -> u64 {
+pub(crate) fn random() -> u64 {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     loop {
         let value = RandomState::new().hash_one(COUNT.fetch_add(1, Ordering::Relaxed));
