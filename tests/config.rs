@@ -217,3 +217,36 @@ fn tracing_is_off_until_it_has_an_endpoint() {
         assert!(tracing(wrong).unwrap_err().starts_with(field), "{wrong}");
     }
 }
+
+#[test]
+fn the_stationmaster_section_is_checked() {
+    #[derive(serde::Deserialize)]
+    struct File {
+        stationmaster: Option<telegraph::config::StationmasterFile>,
+    }
+    let read = |yaml: &str| {
+        let file: File = telegraph::config::parse(yaml).unwrap();
+        let none = |_: &str| None;
+        let mut check = telegraph::config::Check::new(&none);
+        let settings = check.stationmaster(file.stationmaster);
+        check.finish(settings)
+    };
+    assert_eq!(read("{}").unwrap(), None);
+    let key = "ab".repeat(32);
+    let good =
+        format!("stationmaster: {{ url: 'http://s:8060', public_key: {key}, max_age: 24h }}");
+    let settings = read(&good).unwrap().unwrap();
+    assert_eq!(
+        settings.max_age,
+        Some(std::time::Duration::from_secs(86_400))
+    );
+    assert_eq!(settings.public_key.to_string(), key);
+    let bad = "stationmaster: { url: s, public_key: ab, max_age: soon, name: a/b }";
+    let problems = read(bad).unwrap_err().to_string();
+    for field in ["url", "public_key", "max_age", "name"] {
+        assert!(
+            problems.contains(&format!("stationmaster.{field}")),
+            "{problems}"
+        );
+    }
+}

@@ -4,6 +4,12 @@ use std::sync::Arc;
 
 pub struct Live<T>(std::sync::RwLock<Arc<T>>);
 
+impl<T: Default> Default for Live<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
 impl<T> Live<T> {
     pub fn new(value: T) -> Self {
         Self(std::sync::RwLock::new(Arc::new(value)))

@@ -87,6 +87,8 @@ pub struct Rule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Allowed(Rule),
+    /// A component delivers to the target that it was given, which needs no policy.
+    Delivery,
     Denied(Rule),
     /// No policy of this tenant allows it. Across tenants, both have to.
     NothingAllows {
@@ -98,7 +100,7 @@ pub enum Decision {
 
 impl Decision {
     pub fn allowed(&self) -> bool {
-        matches!(self, Self::Allowed(_))
+        matches!(self, Self::Allowed(_) | Self::Delivery)
     }
 }
 
@@ -106,6 +108,7 @@ impl Display for Decision {
     fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Allowed(rule) => write!(to, "allowed by {rule}"),
+            Self::Delivery => to.write_str("allowed, as it is a delivery to its target"),
             Self::Denied(rule) => write!(to, "denied by {rule}"),
             Self::NothingAllows { tenant } if tenant.is_empty() => {
                 to.write_str("no policy of the installation allows it")
@@ -210,11 +213,20 @@ impl Known {
             Ok(question) => question,
             Err(problem) => return Decision::Failed(problem),
         };
-        let answer = |tenant: &str| match self.tenants.get(tenant) {
-            Some(known) => known.answer(tenant, ask, &held, &request, &entities),
-            None => Decision::NothingAllows {
-                tenant: tenant.into(),
-            },
+        let answer = |tenant: &str| {
+            let says = match self.tenants.get(tenant) {
+                Some(known) => known.answer(tenant, ask, &held, &request, &entities),
+                None => Decision::NothingAllows {
+                    tenant: tenant.into(),
+                },
+            };
+            match says {
+                // Its own tenant made it for this. A deny still holds.
+                Decision::NothingAllows { .. } if tenant == home && delivers(ask) => {
+                    Decision::Delivery
+                }
+                says => says,
+            }
         };
         let there_says = answer(there);
         if home == there {
@@ -222,7 +234,7 @@ impl Known {
         }
         // Both have to allow it. A deny is the better reason, whichever side it is from.
         match (answer(home), there_says) {
-            (Decision::Allowed(_), there_says) => there_says,
+            (Decision::Allowed(_) | Decision::Delivery, there_says) => there_says,
             (_, denied @ (Decision::Denied(_) | Decision::Failed(_))) => denied,
             (home_says, _) => home_says,
         }
@@ -241,6 +253,16 @@ impl Known {
         }
         all
     }
+}
+
+/// What components deliver to. They sign only for what they were given, so the target is the right one.
+fn delivers(ask: &Ask<'_>) -> bool {
+    let caller = (ask.caller.component(), ask.caller.kind());
+    let makes_deliveries = matches!(
+        caller,
+        ("pointsman", "destination") | ("gatehouse", "route")
+    );
+    makes_deliveries && !ask.caller.tenant().is_empty() && ask.action == "roundhouse:CallFunction"
 }
 
 fn question(ask: &Ask<'_>, held: &HashSet<Name>) -> Result<(Request, Entities), String> {

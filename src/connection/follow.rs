@@ -57,6 +57,8 @@ pub struct Status {
     /// Up to where the items are known. `None` if this component never had any from a server.
     pub revision: Option<u64>,
     pub refused: usize,
+    /// When the last connection ended. `None` before that, and while connected.
+    pub lost: Option<std::time::Instant>,
     /// Why it is not connected.
     pub problem: Option<String>,
 }
@@ -200,6 +202,7 @@ impl<A: Apply> Follower<A> {
         eprintln!("connected to {}", self.server.url);
         self.status.send_modify(|status| {
             status.connected = true;
+            status.lost = None;
             status.problem = None;
         });
         // The number of the revision, and the items still to come.
@@ -364,6 +367,9 @@ impl<A: Apply> Follower<A> {
 
     fn tell(&self, problem: Option<String>) {
         self.status.send_modify(|status| {
+            if status.connected {
+                status.lost = Some(std::time::Instant::now());
+            }
             status.connected = false;
             status.problem = problem;
         });

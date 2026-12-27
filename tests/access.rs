@@ -261,6 +261,24 @@ fn changes_take_effect_at_once() {
 }
 
 #[test]
+fn only_a_delivery_needs_no_policy() {
+    let access = Access::default();
+    let to = |caller: &str, action: &str| decide(&access, caller, action, TOTAL);
+    assert_eq!(to("pointsman:shop:destination/d", CALL), Decision::Delivery);
+    assert_eq!(to("gatehouse:shop:route/r", CALL), Decision::Delivery);
+    for (caller, action) in [
+        ("pointsman:shop:destination/d", "roundhouse:PutFunction"),
+        ("pointsman:shop:events", CALL),
+        ("gatehouse:shop:destination/d", CALL),
+        ("roundhouse:shop:function/f", CALL),
+        ("pointsman:billing:destination/d", CALL),
+        ("pointsman::destination/d", CALL),
+    ] {
+        assert!(!to(caller, action).allowed(), "{caller} {action}");
+    }
+}
+
+#[test]
 fn groups_in_a_circle_do_no_harm() {
     let access = shop();
     let (a, b) = ("stationmaster:shop:group/a", "stationmaster:shop:group/b");

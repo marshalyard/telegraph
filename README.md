@@ -8,6 +8,7 @@ way.
 | Module | What it does |
 |---|---|
 | `access` | Decides what a caller may do, with policies like those of AWS IAM, evaluated by Cedar |
+| `guard` | Knows who is calling a component and whether they may, from its own copy of what stationmaster knows |
 | `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets |
 | `server` | Serves HTTP with limits on connections, headers and bodies, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
 | `client` | Sends over `http` and `https`, trusting the system's certificates |
@@ -16,6 +17,7 @@ way.
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |
 | `process` | Waits for the signals to reload and to stop |
+| `testing` | A stationmaster for the tests of components; needs the feature `testing` |
 | `live` | Holds a value that a reload can replace while it is being read |
 
 Only what at least two components need is here.
@@ -25,7 +27,7 @@ Only what at least two components need is here.
 It is not on crates.io. A component names a version by its tag:
 
 ```toml
-telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.1.0" }
+telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.5.0" }
 ```
 
 The version is below 1.0, so a new minor version may break its users. What changed is in the
@@ -35,7 +37,7 @@ It needs Rust 1.89 and runs on Unix, inside a Tokio runtime.
 
 ## Name
 
-Rail yards and signal boxes were joined by the telegraph line. This library's `connection` will join
+Rail yards and signal boxes were joined by the telegraph line. This library's `connection` joins
 components to [stationmaster](https://marshalyard.github.io/docs/design/stationmaster.html), and later
 to [signalbox](https://marshalyard.github.io/docs/design/signalbox.html).
 

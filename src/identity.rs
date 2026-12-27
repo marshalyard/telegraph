@@ -119,7 +119,8 @@ impl Display for Name {
 }
 
 /// The public half of a [`Key`], written as 64 hexadecimal digits.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PublicKey(String);
 
 impl PublicKey {
@@ -151,6 +152,20 @@ impl FromStr for PublicKey {
         } else {
             Err("a public key has 64 hexadecimal digits, in lower case".into())
         }
+    }
+}
+
+impl TryFrom<String> for PublicKey {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
+    }
+}
+
+impl From<PublicKey> for String {
+    fn from(key: PublicKey) -> Self {
+        key.0
     }
 }
 
@@ -249,7 +264,7 @@ impl Identity {
 }
 
 /// Whose tokens are accepted.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signer {
     pub name: Name,
     pub key: PublicKey,

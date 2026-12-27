@@ -7,9 +7,12 @@ pub mod client;
 pub mod config;
 pub mod connection;
 mod files;
+pub mod guard;
 pub mod identity;
 pub mod live;
 pub mod metrics;
 pub mod process;
 pub mod server;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod trace;

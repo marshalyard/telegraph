@@ -11,6 +11,8 @@ use http::Uri;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
+use crate::guard;
+
 /// Everything that is wrong with a config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Errors(pub Vec<String>);
@@ -135,6 +137,33 @@ impl<'a> Check<'a> {
         headers
     }
 
+    /// `None` when there is no such section: nobody is asked who they are.
+    pub fn stationmaster(&mut self, raw: Option<StationmasterFile>) -> Option<guard::Settings> {
+        let raw = raw?;
+        let url = self.url("stationmaster.url", &raw.url);
+        let field = "stationmaster.public_key";
+        let key = self.text(field, &raw.public_key)?.parse();
+        let key = key.map_err(|problem: String| self.fail(field, &problem));
+        let max_age = raw.max_age.map(|age| {
+            let field = "stationmaster.max_age";
+            self.value(field, Some(age), Duration::MAX, duration)
+        });
+        let name = raw.name.filter(|name| {
+            let good = guard::component(name).is_ok();
+            if !good {
+                let problem = "can have only letters, digits, `-`, `_` and `.`";
+                self.fail("stationmaster.name", problem);
+            }
+            good
+        });
+        Some(guard::Settings {
+            url: url?,
+            public_key: key.ok()?,
+            name,
+            max_age,
+        })
+    }
+
     /// `None` when no endpoint is named: tracing is off.
     pub fn tracing(&mut self, raw: TracingFile) -> Option<Tracing> {
         let endpoint = self.url("tracing.endpoint", &raw.endpoint?);
@@ -149,6 +178,16 @@ impl<'a> Check<'a> {
             headers,
         })
     }
+}
+
+/// The `stationmaster` section as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StationmasterFile {
+    url: String,
+    public_key: String,
+    name: Option<String>,
+    max_age: Option<String>,
 }
 
 /// The `tracing` section as written.
