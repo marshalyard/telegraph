@@ -316,6 +316,30 @@ async fn a_token_is_taken_from_where_it_may_be() {
 }
 
 #[tokio::test]
+async fn a_stranger_is_told_what_would_be_taken() {
+    let mut station = Station::new().await;
+    let (guard, _run) = station.guard(&station.settings()).await;
+    station.shop().await;
+    station.settled().await;
+    for token in [None, Some("x")] {
+        for bearer in [true, false] {
+            let mut headers = HeaderMap::new();
+            if let Some(token) = token {
+                headers.insert(HEADER, token.parse().unwrap());
+            }
+            let refusal = guard.caller(&mut headers, bearer).unwrap_err();
+            assert_eq!(refusal.status(), 401);
+            // Where `Authorization` is not taken, offering it would mislead.
+            let challenge = refusal.headers().get("www-authenticate");
+            assert_eq!(
+                challenge.map(|c| c.as_bytes()),
+                bearer.then_some(&b"Bearer"[..])
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_account_signs_in() {
     let mut station = Station::new().await;
     let (guard, _run) = station.guard(&station.settings()).await;

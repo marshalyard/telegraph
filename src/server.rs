@@ -166,6 +166,12 @@ pub fn answer(status: StatusCode, text: &str) -> Reply {
     answer
 }
 
+/// An answer with JSON in it.
+pub fn json(status: StatusCode, value: &serde_json::Value) -> Reply {
+    let answer = answer(status, &value.to_string());
+    with(answer, CONTENT_TYPE, "application/json")
+}
+
 pub fn with(mut answer: Reply, name: HeaderName, value: &'static str) -> Reply {
     let value = HeaderValue::from_static(value);
     answer.headers_mut().insert(name, value);

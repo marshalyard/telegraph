@@ -250,3 +250,19 @@ fn the_stationmaster_section_is_checked() {
         );
     }
 }
+
+#[test]
+fn documents_are_read_one_by_one_with_their_lines() {
+    let text = "# about them\n---\nkind: Function\nname: a\n---\n\n# the second\nname: b\n---\n";
+    let all = telegraph::config::documents(text).unwrap();
+    let lines: Vec<_> = all.iter().map(|one| one.line).collect();
+    assert_eq!(lines, [3, 8]);
+    assert_eq!(all[0].fields["kind"], "Function");
+    assert_eq!(all[1].fields["name"], "b");
+    // A mistake is named with its line in the file, not in its document.
+    let problem = telegraph::config::documents("name: a\n---\nname: b\n  wrong: [\n").unwrap_err();
+    assert!(
+        problem.contains("line 5") || problem.contains("line 4"),
+        "{problem}"
+    );
+}

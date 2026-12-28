@@ -9,9 +9,9 @@ way.
 |---|---|
 | `access` | Decides what a caller may do, with policies like those of AWS IAM, evaluated by Cedar |
 | `guard` | Knows who is calling a component and whether they may, from its own copy of what stationmaster knows |
-| `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets |
+| `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets. Reads files of several documents |
 | `server` | Serves HTTP with limits on connections, headers, bodies and clients that stop reading, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
-| `client` | Sends over `http` and `https`, trusting the system's certificates |
+| `client` | Sends over `http` and `https`, trusting the system's certificates, and asks a component's API as whoever runs a command |
 | `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component. Each item is done, refused, or still worked on |
 | `identity` | Names, private keys, and the signed tokens with which a caller proves who it is |
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |

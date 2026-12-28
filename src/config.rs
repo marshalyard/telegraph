@@ -10,6 +10,7 @@ use std::time::Duration;
 use http::Uri;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::{guard, tenant};
 
@@ -24,6 +25,38 @@ impl std::fmt::Display for Errors {
 }
 
 impl std::error::Error for Errors {}
+
+/// One of the YAML documents of a file that declares things.
+#[derive(Debug, PartialEq)]
+pub struct Document {
+    /// The line of the file that it starts at.
+    pub line: usize,
+    pub fields: Map<String, Value>,
+}
+
+/// Reads YAML documents, separated by `---`. A mistake is named with its line in the file.
+pub fn documents(text: &str) -> Result<Vec<Document>, String> {
+    let is_empty = |line: &str| line.trim().is_empty() || line.trim().starts_with('#');
+    let mut all = Vec::new();
+    // Each is read alone, after as many empty lines as came before it.
+    let mut one = String::new();
+    let mut lines = 0;
+    for line in text.lines().chain(["---"]) {
+        lines += 1;
+        if line.trim_end() != "---" {
+            one.push_str(line);
+            one.push('\n');
+            continue;
+        }
+        if !one.lines().all(is_empty) {
+            let fields = parse::<Map<String, Value>>(&one).map_err(|p| p.to_string())?;
+            let line = 1 + one.lines().take_while(|line| is_empty(line)).count();
+            all.push(Document { line, fields });
+        }
+        one = "\n".repeat(lines);
+    }
+    Ok(all)
+}
 
 /// Reads YAML. A mistake in its form is reported alone, with its line.
 pub fn parse<T: DeserializeOwned>(text: &str) -> Result<T, Errors> {

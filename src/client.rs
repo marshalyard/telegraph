@@ -1,13 +1,25 @@
-//! The HTTP client that components send with.
+//! The HTTP client that components send with, and the one that their command lines ask an [`Api`] with.
 
 use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http::header::LINK;
+use http::{Method, Request, StatusCode, Uri};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
+
+use crate::guard::component;
+use crate::identity::{Identity, Key, Name};
+
+/// How long a command waits for one answer.
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ANSWER: usize = 64 * 1024 * 1024;
 
 /// Sends over `http` and `https`, and keeps connections for the next request.
 pub type Http = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -56,4 +68,80 @@ pub fn describe(problem: &dyn std::error::Error) -> String {
         cause = next.source();
     }
     text
+}
+
+/// Who runs a command: `STATIONMASTER_ACCOUNT` and the key in the file that `STATIONMASTER_KEY` names.
+/// `env` looks up environment variables.
+pub fn account(env: &dyn Fn(&str) -> Option<String>) -> Result<Identity, String> {
+    let need = |name: &str, what: &str| env(name).ok_or_else(|| format!("set {name} to {what}"));
+    let name = need(
+        "STATIONMASTER_ACCOUNT",
+        "your account, such as stationmaster::account/mira",
+    )?;
+    let path = need("STATIONMASTER_KEY", "the file with its key")?;
+    // Not made here: a new key would only be refused.
+    if !Path::new(&path).exists() {
+        return Err(format!("{path}: there is no such file"));
+    }
+    let key = Key::open(Path::new(&path)).map_err(|problem| format!("{path}: {problem}"))?;
+    Ok(Identity {
+        name: name.parse()?,
+        key: Arc::new(key),
+    })
+}
+
+/// The API of one component, and who asks it.
+pub struct Api {
+    url: String,
+    identity: Identity,
+    audience: Name,
+    http: Http,
+}
+
+/// What an [`Api`] answered.
+#[derive(Debug)]
+pub struct Answer {
+    pub status: StatusCode,
+    pub text: String,
+    /// The path of the rest, if a list has more.
+    pub next: Option<String>,
+}
+
+impl Api {
+    /// The API of `name`, such as `signalbox`, at `url`.
+    pub fn new(url: &str, name: &str, identity: Identity) -> Result<Self, String> {
+        let (http, _) = http(url.starts_with("https:")).map_err(|problem| problem.to_string())?;
+        Ok(Self {
+            url: url.trim_end_matches('/').into(),
+            identity,
+            audience: component(name)?,
+            http,
+        })
+    }
+
+    /// Sends one request, signed. An answer that refuses it is an answer too.
+    pub async fn send(&self, method: Method, path: &str, body: &str) -> Result<Answer, String> {
+        let uri: Uri = format!("{}{path}", self.url)
+            .parse()
+            .map_err(|_| format!("{}{path} is not an address", self.url))?;
+        let mut request = Request::new(Full::new(Bytes::from(body.to_string())));
+        *request.method_mut() = method;
+        *request.uri_mut() = uri;
+        *request.headers_mut() = self.identity.headers(&self.audience);
+        let answer = async {
+            let answer = self.http.request(request).await.map_err(|p| describe(&p))?;
+            let status = answer.status();
+            let next = answer.headers().get(LINK).and_then(|link| {
+                let (next, _) = link.to_str().ok()?.strip_prefix('<')?.split_once('>')?;
+                Some(next.to_string())
+            });
+            let body = Limited::new(answer.into_body(), MAX_ANSWER).collect().await;
+            let body = body.map_err(|problem| problem.to_string())?.to_bytes();
+            let text = String::from_utf8_lossy(&body).into_owned();
+            Ok(Answer { status, text, next })
+        };
+        let answer = tokio::time::timeout(TIMEOUT, answer).await;
+        let answer = answer.unwrap_or_else(|_| Err("no answer in time".into()));
+        answer.map_err(|problem: String| format!("{}: {problem}", self.url))
+    }
 }

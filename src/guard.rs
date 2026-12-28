@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use http::header::WWW_AUTHENTICATE;
 use http::{HeaderMap, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -22,7 +23,7 @@ use crate::connection::{Apply, Follower, Id, Item, Progress, Server, Status, Tim
 use crate::identity::{take, Caller, Identity, Key, Name, PublicKey, Refused, Signer, Signers};
 use crate::live::Live;
 use crate::metrics::Text;
-use crate::server::{answer, Reply};
+use crate::server::{answer, with, Reply};
 
 /// Repeated refusals are written to the log again only after this.
 const QUIET: Duration = Duration::from_secs(60);
@@ -274,13 +275,16 @@ impl Guard {
         let token = take(headers, bearer);
         self.usable()?;
         let Some(token) = token else {
-            return Err(self.stranger("a Marshalyard-Token is needed"));
+            return Err(challenged(
+                self.stranger("a Marshalyard-Token is needed"),
+                bearer,
+            ));
         };
         self.rules
             .caller(&token, &self.audience)
             .map(|caller| caller.name)
             .map_err(|refused| match refused {
-                Refused::Wrong(_) => self.stranger("the token is not valid"),
+                Refused::Wrong(_) => challenged(self.stranger("the token is not valid"), bearer),
                 // The clock may be set right soon, and an event must not be lost until then.
                 Refused::Time => {
                     self.unknown.fetch_add(1, Ordering::Relaxed);
@@ -380,6 +384,14 @@ impl Guard {
             text.head(&name, "gauge", help);
             text.sample(&name, "", age.as_secs());
         }
+    }
+}
+
+/// Tells a caller that was not recognised what would be: a bearer token, where that is taken.
+fn challenged(refusal: Reply, bearer: bool) -> Reply {
+    match bearer {
+        true => with(refusal, WWW_AUTHENTICATE, "Bearer"),
+        false => refusal,
     }
 }
 
