@@ -23,7 +23,7 @@ use serde_json::Value;
 use crate::identity::Name;
 
 pub use feed::{Feed, Seen, Stream};
-pub use follow::{Apply, Follower, Server, Status};
+pub use follow::{Apply, Follower, Progress, Server, Status};
 
 /// Where a component connects, and where it reports.
 pub const CONNECT: &str = "/v1/connect";
@@ -56,7 +56,7 @@ pub struct Claim {
     pub revision: u64,
 }
 
-/// An item that a component did not take, or would not let go of.
+/// An item that a component did not take or let go of, or not yet, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     #[serde(flatten)]
@@ -97,6 +97,9 @@ struct Report {
     held: Claim,
     digest: String,
     refused: Vec<Refusal>,
+    /// Left out by older components, and ignored by older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    working: Vec<Refusal>,
 }
 
 /// How long things may take. Both ends need the same.

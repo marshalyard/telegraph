@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::future::Future;
+use std::future::{pending, Future};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,9 +32,32 @@ const SIGNATURE: usize = 100;
 
 /// What a component does with its items. A change that is refused, with a reason, must leave what was
 /// there before as it is. It is tried again from time to time, as the reason may pass.
+///
+/// Changes are made one after the other, and nothing is heard or reported meanwhile. So whatever may
+/// take long, such as fetching, is only started here, and the answer is [`Progress::Working`].
 pub trait Apply: Send {
-    fn set(&mut self, item: &Item) -> impl Future<Output = Result<(), String>> + Send;
-    fn remove(&mut self, id: &Id) -> impl Future<Output = Result<(), String>> + Send;
+    /// Called again with the same item while it is worked on, and with another one if that is wanted
+    /// now. The last call counts, also if it is for what runs already.
+    fn set(&mut self, item: &Item) -> impl Future<Output = Result<Progress, String>> + Send;
+
+    /// Also called for an item that is still worked on and never ran, so that the work can be ended.
+    fn remove(&mut self, id: &Id) -> impl Future<Output = Result<Progress, String>> + Send;
+
+    /// Waits until the work on some item has ended, well or not, and says which. The change is then
+    /// tried again at once. This is dropped and called again often, which must lose nothing, as with
+    /// the `recv` of a channel.
+    fn ended(&mut self) -> impl Future<Output = Id> + Send {
+        pending()
+    }
+}
+
+/// How far a change is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Done,
+    /// What was there before goes on until it is done. The text is for a person, such as "fetching its
+    /// code".
+    Working(String),
 }
 
 /// The server to follow.
@@ -57,6 +80,8 @@ pub struct Status {
     /// Up to where the items are known. `None` if this component never had any from a server.
     pub revision: Option<u64>,
     pub refused: usize,
+    /// How many changes are still worked on.
+    pub working: usize,
     /// When the last connection ended. `None` before that, and while connected.
     pub lost: Option<std::time::Instant>,
     /// Why it is not connected.
@@ -72,7 +97,9 @@ pub struct Follower<A> {
     items: BTreeMap<Id, Held>,
     /// Whether the file is behind.
     unsaved: bool,
+    /// Both with the reason. An item is in one of them at most.
     refused: BTreeMap<Id, String>,
+    working: BTreeMap<Id, String>,
     retry_at: Instant,
     status: watch::Sender<Status>,
 }
@@ -83,7 +110,7 @@ struct Saved {
     items: Vec<Held>,
 }
 
-/// `running` differs from `wanted` while the component refuses the change.
+/// `running` differs from `wanted` while the component refuses the change or works on it.
 #[derive(Clone, Serialize, Deserialize)]
 struct Held {
     /// `None` when it should be removed.
@@ -105,6 +132,7 @@ impl<A: Apply> Follower<A> {
             items: BTreeMap::new(),
             unsaved: false,
             refused: BTreeMap::new(),
+            working: BTreeMap::new(),
             status: watch::channel(Status::default()).0,
         };
         for held in saved.items {
@@ -122,19 +150,25 @@ impl<A: Apply> Follower<A> {
         if self.items.get(&id).is_some_and(runs) {
             return;
         }
-        // It was refused, or is being removed: go on with what there was.
+        // It was refused, needs longer, or is being removed: go on with what there was.
         let Some(before) = held.running else { return };
+        let mut again = held.wanted.is_none() || self.working.contains_key(&id);
         match self.apply.set(&before).await {
-            Ok(()) => {
-                let wanted = held.wanted;
-                let removing = wanted.is_none();
+            Ok(Progress::Done) => {
+                let wanted = held.wanted.clone();
                 let running = Some(before);
                 self.items.insert(id.clone(), Held { wanted, running });
-                if removing {
-                    self.change(id, None).await;
-                }
             }
-            Err(reason) => self.refuse(&id, reason),
+            // It is not there any more, so what is wanted now comes first.
+            Ok(Progress::Working(what)) => {
+                self.working.insert(id.clone(), what);
+                again = true;
+            }
+            Err(reason) if !again => self.refuse(&id, reason),
+            Err(_) => {}
+        }
+        if again {
+            self.change(id, held.wanted).await;
         }
     }
 
@@ -161,7 +195,12 @@ impl<A: Apply> Follower<A> {
             let again = Instant::now() + wait.mul_f64(0.5 + part / 2.0);
             // Refusals can pass while the server is away.
             while Instant::now() < again {
-                sleep_until(again.min(self.retry_at)).await;
+                tokio::select! {
+                    () = sleep_until(again.min(self.retry_at)) => {}
+                    id = self.apply.ended() => {
+                        self.try_again(id).await;
+                    }
+                }
                 if Instant::now() >= self.retry_at {
                     self.retry().await;
                 }
@@ -227,6 +266,12 @@ impl<A: Apply> Follower<A> {
                 message = lines.next() => message?,
                 () = sleep_until(heard + times.silence) => return Err("it went silent".into()),
                 () = sleep_until(report), if list.is_none() && !only_list => continue,
+                id = self.apply.ended() => {
+                    if self.try_again(id).await {
+                        report = Instant::now();
+                    }
+                    continue;
+                }
                 () = sleep_until(self.retry_at) => {
                     if self.retry().await {
                         report = Instant::now();
@@ -320,40 +365,67 @@ impl<A: Apply> Follower<A> {
         }
     }
 
-    /// Makes what runs what is wanted, unless the component refuses.
+    /// Makes what runs what is wanted, unless the component refuses or needs longer.
     async fn settle(&mut self, id: &Id, held: &mut Held) {
+        let working = self.working.contains_key(id);
         let result = match (&held.wanted, &held.running) {
-            (Some(wanted), Some(running)) if wanted.spec == running.spec => Ok(()),
+            (Some(wanted), Some(running)) if wanted.spec == running.spec && !working => {
+                Ok(Progress::Done)
+            }
             (Some(wanted), _) => self.apply.set(wanted).await,
             (None, Some(_)) => self.apply.remove(id).await,
-            (None, None) => Ok(()),
+            (None, None) => {
+                // Nothing runs that would have to be waited for.
+                if working {
+                    let _ = self.apply.remove(id).await;
+                }
+                Ok(Progress::Done)
+            }
         };
         match result {
-            Ok(()) => {
+            Ok(Progress::Done) => {
                 self.refused.remove(id);
+                self.working.remove(id);
                 held.running = held.wanted.clone();
+            }
+            Ok(Progress::Working(what)) => {
+                self.refused.remove(id);
+                self.working.insert(id.clone(), what);
             }
             Err(reason) => self.refuse(id, reason),
         }
     }
 
     fn refuse(&mut self, id: &Id, reason: String) {
+        self.working.remove(id);
         if self.refused.get(id) != Some(&reason) {
             eprintln!("warning: {} {} was refused: {reason}", id.kind, id.name);
             self.refused.insert(id.clone(), reason);
         }
     }
 
-    /// Tries what was refused again. `true` if there is something new to report.
+    /// Tries what is not done again. `true` if there is something new to report.
     async fn retry(&mut self) -> bool {
-        let before = self.refused.clone();
-        for id in before.keys() {
-            let wanted = self.items.get(id).and_then(|held| held.wanted.clone());
-            self.change(id.clone(), wanted).await;
+        let open = self.refused.keys().chain(self.working.keys());
+        let mut news = false;
+        for id in open.cloned().collect::<Vec<_>>() {
+            news |= self.try_again(id).await;
         }
         self.retry_at = Instant::now() + self.server.times.retry;
+        news
+    }
+
+    /// The same for one item, which may be done already.
+    async fn try_again(&mut self, id: Id) -> bool {
+        let state = |all: &Self| (all.refused.get(&id).cloned(), all.working.get(&id).cloned());
+        let before = state(self);
+        if before == (None, None) {
+            return false;
+        }
+        let wanted = self.items.get(&id).and_then(|held| held.wanted.clone());
+        self.change(id.clone(), wanted).await;
         self.tell_items();
-        self.refused != before
+        state(self) != before
     }
 
     fn reached(&mut self, server: &Claim, revision: u64) {
@@ -380,6 +452,7 @@ impl<A: Apply> Follower<A> {
         self.status.send_modify(|status| {
             status.revision = self.from.as_ref().map(|from| from.revision);
             status.refused = self.refused.len();
+            status.working = self.working.len();
         });
     }
 
@@ -415,14 +488,18 @@ impl<A: Apply> Follower<A> {
             return Ok(());
         };
         let wanted = self.items.values().filter_map(|held| held.wanted.as_ref());
-        let refused = self.refused.iter().map(|(id, reason)| Refusal {
-            id: id.clone(),
-            reason: reason.clone(),
-        });
+        let with_reasons = |all: &BTreeMap<Id, String>| {
+            let one = |(id, reason): (&Id, &String)| Refusal {
+                id: id.clone(),
+                reason: reason.clone(),
+            };
+            all.iter().map(one).collect()
+        };
         let report = Report {
             held,
             digest: digest(wanted),
-            refused: refused.collect(),
+            refused: with_reasons(&self.refused),
+            working: with_reasons(&self.working),
         };
         let body = serde_json::to_vec(&report).map_err(|problem| problem.to_string())?;
         self.send(Method::POST, REPORT, body.into()).await?;

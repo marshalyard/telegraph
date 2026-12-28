@@ -35,6 +35,8 @@ struct Shared {
     state: Mutex<State>,
     /// Counts what the open connection should look at.
     news: watch::Sender<u64>,
+    /// Counts what was heard of the component.
+    heard: watch::Sender<u64>,
 }
 
 struct State {
@@ -59,6 +61,7 @@ struct State {
     heard: Option<Instant>,
     revision: Option<u64>,
     refused: Vec<Refusal>,
+    working: Vec<Refusal>,
 }
 
 /// What a server knows about a component.
@@ -69,6 +72,8 @@ pub struct Seen {
     /// It has dealt with every change up to this one, as of its last report.
     pub revision: Option<u64>,
     pub refused: Vec<Refusal>,
+    /// What it knows of and is not done with yet. What was there before goes on.
+    pub working: Vec<Refusal>,
     /// It holds the state of another server, or a later one, and changes nothing until
     /// [`Feed::accept`].
     pub mismatch: Option<Claim>,
@@ -95,6 +100,7 @@ impl Feed {
             heard: None,
             revision: None,
             refused: Vec::new(),
+            working: Vec::new(),
         };
         Self(Arc::new(Shared {
             component,
@@ -102,6 +108,7 @@ impl Feed {
             times,
             state: Mutex::new(state),
             news: watch::channel(0).0,
+            heard: watch::channel(0).0,
         }))
     }
 
@@ -172,6 +179,7 @@ impl Feed {
         drop(state);
         // An older connection ends.
         self.wake();
+        self.tell();
         let feed = self.clone();
         tokio::spawn(async move {
             let mut lines = Lines {
@@ -187,6 +195,8 @@ impl Feed {
             if state.connection == own {
                 state.connected = false;
             }
+            drop(state);
+            feed.tell();
         });
         let lines = HeaderValue::from_static("text/plain");
         response.headers_mut().insert(CONTENT_TYPE, lines);
@@ -249,12 +259,14 @@ impl Feed {
         state.accepted = None;
         state.revision = Some(report.held.revision);
         state.refused = report.refused;
+        state.working = report.working;
         let differs = report.held.revision == state.now.revision
             && report.digest != digest(state.items.values())
             && !state.corrected;
         state.differs |= differs;
         state.corrected |= differs;
         drop(state);
+        self.tell();
         if differs {
             eprintln!("warning: a component holds other items than it should; sending all of them");
             self.wake();
@@ -277,8 +289,15 @@ impl Feed {
             connected: state.connected && state.heard.is_some_and(lately),
             revision: state.revision,
             refused: state.refused.clone(),
+            working: state.working.clone(),
             mismatch: state.mismatch.clone(),
         }
+    }
+
+    /// Changes whenever the component reports, connects or leaves, so that the server can look at once
+    /// at what it has [`seen`](Self::seen). Nothing tells that a component has gone silent.
+    pub fn heard(&self) -> watch::Receiver<u64> {
+        self.0.heard.subscribe()
     }
 
     /// Ends the connection and takes no other. Needed before the server can stop.
@@ -289,6 +308,10 @@ impl Feed {
 
     fn wake(&self) {
         self.0.news.send_modify(|count| *count += 1);
+    }
+
+    fn tell(&self) {
+        self.0.heard.send_modify(|count| *count += 1);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

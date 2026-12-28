@@ -27,3 +27,19 @@ pub fn split_path(path: &str) -> Option<(&str, &str)> {
         None => Some((DEFAULT, path)),
     }
 }
+
+/// Whether something new, such as a tenant or a function, can have this name. It has to do as the name
+/// of a repository, a host and a container too.
+pub fn check_name(name: &str) -> Result<(), &'static str> {
+    if plain(name) && !name.starts_with('-') && !name.ends_with('-') {
+        Ok(())
+    } else {
+        Err("a name is up to 63 lowercase letters and digits, with `-` only between them")
+    }
+}
+
+/// Whether a name was allowed before, when a `-` could be at an end as well.
+pub(crate) fn plain(name: &str) -> bool {
+    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    (1..=63).contains(&name.len()) && name.chars().all(valid)
+}

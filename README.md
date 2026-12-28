@@ -12,14 +12,14 @@ way.
 | `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets |
 | `server` | Serves HTTP with limits on connections, headers, bodies and clients that stop reading, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
 | `client` | Sends over `http` and `https`, trusting the system's certificates |
-| `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component |
+| `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component. Each item is done, refused, or still worked on |
 | `identity` | Names, private keys, and the signed tokens with which a caller proves who it is |
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |
 | `process` | Waits for the signals to reload and to stop |
 | `testing` | A stationmaster for the tests of components; needs the feature `testing` |
 | `live` | Holds a value that a reload can replace while it is being read |
-| `tenant` | Names and addresses what belongs to a tenant: `shop/resize`, `/tenants/shop/functions/resize` |
+| `tenant` | Names and addresses what belongs to a tenant: `shop/resize`, `/tenants/shop/functions/resize`. Says which names something new can have |
 
 Only what at least two components need is here.
 
@@ -28,7 +28,7 @@ Only what at least two components need is here.
 It is not on crates.io. A component names a version by its tag:
 
 ```toml
-telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.6.0" }
+telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.9.0" }
 ```
 
 The version is below 1.0, so a new minor version may break its users. What changed is in the

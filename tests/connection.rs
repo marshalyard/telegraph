@@ -16,13 +16,14 @@ use hyper::body::{Body, Frame, Incoming};
 use serde_json::json;
 use telegraph::client::http;
 use telegraph::connection::{
-    Apply, Claim, Feed, Follower, Id, Item, Server, Status, Stream, Times, CONNECT, REPORT,
+    Apply, Claim, Feed, Follower, Id, Item, Progress, Server, Status, Stream, Times, CONNECT,
+    REPORT,
 };
 use telegraph::identity::{take, Identity, Key, Signer, Signers, HEADER, SHORT};
 use telegraph::server::{answer, read, serve};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 
 const TIMES: Times = Times {
@@ -175,27 +176,66 @@ struct Inside {
     /// Specs that are not taken, and names that are not let go of.
     refuses: BTreeSet<String>,
     applied: usize,
+    /// Specs that need work first, and names that need it to go.
+    slow: BTreeSet<String>,
+    /// What is worked on, by name: a spec, or nothing for a removal.
+    works: BTreeMap<String, Option<String>>,
+    /// For whoever waits for work to end.
+    ends: Vec<Id>,
+    news: Arc<Notify>,
+}
+
+impl Inside {
+    /// Whether it takes longer, and nothing is applied yet.
+    fn takes_longer(&mut self, name: &str, spec: Option<&str>) -> bool {
+        // The last call counts.
+        self.works.remove(name);
+        let slow = self.slow.contains(spec.unwrap_or(name));
+        if slow {
+            self.works.insert(name.into(), spec.map(Into::into));
+        }
+        slow
+    }
 }
 
 impl Apply for Yard {
-    async fn set(&mut self, item: &Item) -> Result<(), String> {
+    async fn set(&mut self, item: &Item) -> Result<Progress, String> {
         let mut inside = self.0.lock().unwrap();
         let spec = item.spec.as_str().unwrap().to_string();
         if inside.refuses.contains(&spec) {
             return Err(format!("no {spec}"));
         }
+        if inside.takes_longer(&item.id.name, Some(&spec)) {
+            return Ok(Progress::Working(format!("fetching {spec}")));
+        }
         inside.applied += 1;
         inside.runs.insert(item.id.name.clone(), spec);
-        Ok(())
+        Ok(Progress::Done)
     }
 
-    async fn remove(&mut self, id: &Id) -> Result<(), String> {
+    async fn remove(&mut self, id: &Id) -> Result<Progress, String> {
         let mut inside = self.0.lock().unwrap();
         if inside.refuses.contains(&id.name) {
             return Err("still busy".into());
         }
+        if inside.takes_longer(&id.name, None) {
+            return Ok(Progress::Working("emptying".into()));
+        }
         inside.runs.remove(&id.name);
-        Ok(())
+        Ok(Progress::Done)
+    }
+
+    async fn ended(&mut self) -> Id {
+        loop {
+            let news = {
+                let mut inside = self.0.lock().unwrap();
+                if let Some(id) = inside.ends.pop() {
+                    return id;
+                }
+                inside.news.clone()
+            };
+            news.notified().await;
+        }
     }
 }
 
@@ -217,6 +257,26 @@ impl Yard {
     fn relent(&self) {
         self.0.lock().unwrap().refuses.clear();
     }
+
+    /// `what` is a spec, or a name to remove.
+    fn slow(&self, what: &str) {
+        self.0.lock().unwrap().slow.insert(what.into());
+    }
+
+    fn works(&self) -> String {
+        let inside = self.0.lock().unwrap();
+        let works = inside.works.iter();
+        let works = works.map(|(k, v)| format!("{k}={}", v.as_deref().unwrap_or("-")));
+        works.collect::<Vec<_>>().join(" ")
+    }
+
+    /// The work on one item ends, so that `what` is quick from now on.
+    fn end(&self, name: &str, what: &str) {
+        let mut inside = self.0.lock().unwrap();
+        inside.slow.remove(what);
+        inside.ends.push(id(name));
+        inside.news.notify_one();
+    }
 }
 
 /// A component, until dropped.
@@ -233,13 +293,23 @@ impl Drop for Component {
 }
 
 async fn component(address: &str, folder: &Path, yard: Yard) -> Component {
+    component_with(address, folder, yard, TIMES).await
+}
+
+/// One that tries nothing again by itself for as long as a test runs.
+async fn patient(address: &str, folder: &Path, yard: Yard) -> Component {
+    let retry = Duration::from_secs(3600);
+    component_with(address, folder, yard, Times { retry, ..TIMES }).await
+}
+
+async fn component_with(address: &str, folder: &Path, yard: Yard, times: Times) -> Component {
     let server = Server {
         url: format!("http://{address}").parse().unwrap(),
         client: http(false).unwrap().0,
         identity: ROUNDHOUSE.clone(),
         name: STATION.name.clone(),
         key: STATION.key.public().clone(),
-        times: TIMES,
+        times,
     };
     let follower = Follower::open(server, folder.join("items.json"), yard.clone());
     let follower = follower.await.unwrap();
@@ -403,6 +473,238 @@ async fn a_refused_removal_is_tried_again() {
         until("it is gone", || c.yard.runs().is_empty()).await;
         until("the report", || feed.seen().refused.is_empty()).await;
     }
+}
+
+/// The reasons for what a component is not done with.
+fn working(feed: &Feed) -> String {
+    let working = feed.seen().working.into_iter();
+    let working = working.map(|item| format!("{}: {}", item.id.name, item.reason));
+    working.collect::<Vec<_>>().join(", ")
+}
+
+#[tokio::test]
+async fn what_takes_long_holds_up_nothing_else() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 2, vec![item("one", 1, "big"), item("two", 2, "x")]);
+    let server = serving(&feed).await;
+    let yard = Yard::default();
+    yard.slow("big");
+    let c = patient(&server.address, folder.path(), yard).await;
+    until("the other", || c.yard.runs() == "two=x").await;
+    until("the report", || working(&feed) == "one: fetching big").await;
+    assert_eq!(c.status.borrow().working, 1);
+    // For longer than a silent component is taken for lost.
+    let start = Instant::now();
+    for revision in 3.. {
+        feed.set(item("two", revision, &format!("x{revision}")))
+            .unwrap();
+        let seen = || feed.seen().revision == Some(revision);
+        until("a later change", seen).await;
+        assert!(feed.seen().connected && c.status.borrow().connected);
+        if start.elapsed() > TIMES.silence * 2 {
+            break;
+        }
+    }
+    assert!(feed.seen().refused.is_empty() && c.status.borrow().refused == 0);
+    assert_eq!(working(&feed), "one: fetching big");
+
+    c.yard.end("one", "big");
+    until("it runs", || c.yard.runs().starts_with("one=big ")).await;
+    until("the report", || feed.seen().working.is_empty()).await;
+    assert_eq!(c.status.borrow().working, 0);
+}
+
+#[tokio::test]
+async fn work_that_ends_badly_is_a_refusal() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "big")]);
+    let server = serving(&feed).await;
+    let yard = Yard::default();
+    yard.slow("big");
+    let c = patient(&server.address, folder.path(), yard).await;
+    until("the report", || !feed.seen().working.is_empty()).await;
+    c.yard.refuse("big");
+    c.yard.end("one", "big");
+    until("the reason", || !feed.seen().refused.is_empty()).await;
+    assert_eq!(feed.seen().refused[0].reason, "no big");
+    assert!(feed.seen().working.is_empty());
+    // An end that says nothing new does no harm.
+    c.yard.end("one", "");
+    c.yard.end("unknown", "");
+    // Another one that is worked on is no longer refused.
+    c.yard.slow("bigger");
+    feed.set(item("one", 2, "bigger")).unwrap();
+    until("the report", || working(&feed) == "one: fetching bigger").await;
+    assert!(feed.seen().refused.is_empty());
+    c.yard.refuse("bigger");
+    c.yard.end("one", "bigger");
+    until("the reason", || !feed.seen().refused.is_empty()).await;
+    feed.set(item("one", 3, "x")).unwrap();
+    until("the next change", || c.yard.runs() == "one=x").await;
+    until("the report", || feed.seen().refused.is_empty()).await;
+}
+
+#[tokio::test]
+async fn work_ends_while_the_server_is_away() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "big")]);
+    let mut server = serving(&feed).await;
+    let yard = Yard::default();
+    yard.slow("big");
+    let c = patient(&server.address, folder.path(), yard).await;
+    until("the report", || !feed.seen().working.is_empty()).await;
+    server.stop.take().unwrap().send(()).unwrap();
+    feed.close();
+    until("it is alone", || !c.status.borrow().connected).await;
+    c.yard.end("one", "big");
+    until("it runs", || c.yard.runs() == "one=big").await;
+}
+
+#[tokio::test]
+async fn what_was_there_goes_on_during_the_work() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "x")]);
+    let server = serving(&feed).await;
+    let yard = Yard::default();
+    yard.slow("big");
+    let c = patient(&server.address, folder.path(), yard).await;
+    until("the first", || c.yard.runs() == "one=x").await;
+    feed.set(item("one", 2, "big")).unwrap();
+    until("the report", || !feed.seen().working.is_empty()).await;
+    assert_eq!(c.yard.runs(), "one=x");
+    drop(c);
+
+    // After a restart too, and the work begins again.
+    let yard = Yard::default();
+    yard.slow("big");
+    let c = patient("127.0.0.1:1", folder.path(), yard).await;
+    assert_eq!(
+        (c.yard.runs(), c.yard.works()),
+        ("one=x".into(), "one=big".into())
+    );
+    assert_eq!(c.status.borrow().working, 1);
+    c.yard.end("one", "big");
+    until("the new one", || c.yard.runs() == "one=big").await;
+    drop(c);
+
+    // What ran cannot always be had back at once. What is wanted now comes first then.
+    let yard = Yard::default();
+    yard.refuse("bigger");
+    let c = patient(&server.address, folder.path(), yard).await;
+    feed.set(item("one", 3, "bigger")).unwrap();
+    until("the reason", || !feed.seen().refused.is_empty()).await;
+    assert_eq!(c.yard.runs(), "one=big");
+    drop(c);
+    let yard = Yard::default();
+    yard.slow("big");
+    yard.slow("bigger");
+    let c = patient("127.0.0.1:1", folder.path(), yard).await;
+    assert_eq!(
+        (c.yard.runs(), c.yard.works()),
+        (String::new(), "one=bigger".into())
+    );
+    assert_eq!(c.status.borrow().working, 1);
+}
+
+#[tokio::test]
+async fn work_that_is_no_longer_wanted_ends() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "x")]);
+    let server = serving(&feed).await;
+    let yard = Yard::default();
+    yard.slow("big");
+    yard.slow("bigger");
+    let c = patient(&server.address, folder.path(), yard).await;
+    until("the first", || c.yard.runs() == "one=x").await;
+    feed.set(item("one", 2, "big")).unwrap();
+    until("work", || c.yard.works() == "one=big").await;
+    feed.set(item("one", 3, "bigger")).unwrap();
+    until("other work", || c.yard.works() == "one=bigger").await;
+    // Back to what still runs.
+    feed.set(item("one", 4, "x")).unwrap();
+    until("no work", || c.yard.works().is_empty()).await;
+    until("the report", || feed.seen().revision == Some(4)).await;
+    assert!(feed.seen().working.is_empty() && c.yard.runs() == "one=x");
+
+    // It goes before it ever ran.
+    feed.set(item("two", 5, "big")).unwrap();
+    until("work", || c.yard.works() == "two=big").await;
+    feed.remove(&id("two"), 6).unwrap();
+    until("no work", || c.yard.works().is_empty()).await;
+    until("the report", || feed.seen().revision == Some(6)).await;
+    assert!(feed.seen().working.is_empty() && c.yard.runs() == "one=x");
+}
+
+#[tokio::test]
+async fn a_removal_may_take_long_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "x")]);
+    let server = serving(&feed).await;
+    let yard = Yard::default();
+    yard.slow("one");
+    let c = patient(&server.address, folder.path(), yard).await;
+    until("it runs", || c.yard.runs() == "one=x").await;
+    feed.remove(&id("one"), 2).unwrap();
+    until("the report", || working(&feed) == "one: emptying").await;
+    // It is wanted again before it has gone.
+    feed.set(item("one", 3, "x")).unwrap();
+    until("no work", || c.yard.works().is_empty()).await;
+    feed.remove(&id("one"), 4).unwrap();
+    until("work", || c.yard.works() == "one=-").await;
+    until("the report", || feed.seen().revision == Some(4)).await;
+    drop(c);
+
+    let yard = Yard::default();
+    yard.slow("one");
+    let c = patient(&server.address, folder.path(), yard).await;
+    assert_eq!(
+        (c.yard.runs(), c.yard.works()),
+        ("one=x".into(), "one=-".into())
+    );
+    c.yard.end("one", "one");
+    until("it is gone", || c.yard.runs().is_empty()).await;
+    until("the report", || feed.seen().working.is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_server_is_told_of_every_report() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "x")]);
+    let server = serving(&feed).await;
+    let mut heard = feed.heard();
+    let mut told = async |what: &str, holds: &dyn Fn() -> bool| {
+        let looks = async {
+            while !holds() {
+                heard.changed().await.unwrap();
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(60), looks).await;
+        told.unwrap_or_else(|_| panic!("never: {what}"));
+    };
+    let c = component(&server.address, folder.path(), Yard::default()).await;
+    told("it is there", &|| feed.seen().connected).await;
+    told("its report", &|| feed.seen().revision == Some(1)).await;
+    drop(c);
+    told("it has left", &|| !feed.seen().connected).await;
+}
+
+#[tokio::test]
+async fn reports_are_understood_by_older_and_newer_ends() {
+    // As released up to 0.8.
+    let old = json!({"identity": "a", "revision": 1, "digest": "x",
+        "refused": [{"kind": "function", "name": "one", "reason": "no"}]});
+    let server = feed("a", 1, vec![item("one", 1, "x")]);
+    let answer = server.report(old.to_string().as_bytes());
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    assert_eq!(server.seen().refused[0].reason, "no");
+    assert!(server.seen().working.is_empty());
+    // From a later one.
+    let mut new = old;
+    new["working"] = json!([{"kind": "function", "name": "two", "reason": "soon", "since": 1}]);
+    new["health"] = json!({"ready": true});
+    let answer = server.report(new.to_string().as_bytes());
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    assert_eq!(working(&server), "two: soon");
 }
 
 fn c_revision(feed: &Feed) -> u64 {

@@ -11,7 +11,7 @@ use http::Uri;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::guard;
+use crate::{guard, tenant};
 
 /// Everything that is wrong with a config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,10 +62,16 @@ impl<'a> Check<'a> {
     }
 
     /// A name that is part of an address, and may have to name a host or a container one day.
+    ///
+    /// A `-` at an end was allowed once. It is only warned of, as a component must not fail to start
+    /// after an update because of a name that is in use.
     pub fn short_name(&mut self, field: &str, name: &str) {
-        let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-        if !(1..=63).contains(&name.len()) || !name.chars().all(valid) {
-            let problem = "a name is up to 63 lowercase letters, digits and `-`";
+        let Err(problem) = tenant::check_name(name) else {
+            return;
+        };
+        if tenant::plain(name) {
+            eprintln!("warning: {field}: {problem}; a later version will refuse this one");
+        } else {
             self.fail(field, problem);
         }
     }

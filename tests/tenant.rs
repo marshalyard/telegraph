@@ -1,5 +1,5 @@
 use telegraph::config::Check;
-use telegraph::tenant::{key, parts, split_path, DEFAULT};
+use telegraph::tenant::{check_name, key, parts, split_path, DEFAULT};
 
 #[test]
 fn only_the_default_tenant_is_left_out_of_a_key() {
@@ -31,10 +31,22 @@ fn names_in_addresses_are_short_and_plain() {
         check.short_name("tenants.x", name);
         check.finish(()).err().map(|errors| errors.to_string())
     };
-    for good in ["shop", "a", "shop-2", &"a".repeat(63)] {
+    // Those with a `-` at an end may be in use, and must not stop a component.
+    for good in ["shop", "a", "shop-2", &"a".repeat(63), "-shop", "shop-"] {
         assert_eq!(problem(good), None, "{good}");
     }
     for bad in ["", "Shop", "a_b", "a/b", "a.b", "é", &"a".repeat(64)] {
         assert!(problem(bad).unwrap().contains("tenants.x"), "{bad}");
+    }
+}
+
+#[test]
+fn a_new_name_has_to_do_for_a_repository_too() {
+    for good in ["shop", "a", "0", "shop-2", "a--b", &"a".repeat(63)] {
+        assert_eq!(check_name(good), Ok(()), "{good}");
+    }
+    let bad = ["", "-", "-shop", "shop-", "Shop", "a_b", "a.b", "a/b", "é"];
+    for bad in bad.into_iter().chain([&*"a".repeat(64)]) {
+        assert!(check_name(bad).is_err(), "{bad}");
     }
 }

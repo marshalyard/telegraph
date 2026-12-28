@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use crate::access::{Access, Ask, Decision, Policy};
 use crate::client;
-use crate::connection::{Apply, Follower, Id, Item, Server, Status, Times};
+use crate::connection::{Apply, Follower, Id, Item, Progress, Server, Status, Times};
 use crate::identity::{take, Caller, Identity, Key, Name, PublicKey, Refused, Signer, Signers};
 use crate::live::Live;
 use crate::metrics::Text;
@@ -386,13 +386,14 @@ impl Guard {
 struct Copy(Arc<Rules>);
 
 impl Apply for Copy {
-    async fn set(&mut self, item: &Item) -> Result<(), String> {
+    async fn set(&mut self, item: &Item) -> Result<Progress, String> {
         let entry = Entry::deserialize(&item.spec).map_err(|problem| problem.to_string())?;
-        self.0.set(&item.id.name.parse()?, entry)
+        self.0.set(&item.id.name.parse()?, entry)?;
+        Ok(Progress::Done)
     }
 
-    async fn remove(&mut self, id: &Id) -> Result<(), String> {
+    async fn remove(&mut self, id: &Id) -> Result<Progress, String> {
         self.0.remove(&id.name.parse()?);
-        Ok(())
+        Ok(Progress::Done)
     }
 }
