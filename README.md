@@ -10,7 +10,7 @@ way.
 | `access` | Decides what a caller may do, with policies like those of AWS IAM, evaluated by Cedar |
 | `guard` | Knows who is calling a component and whether they may, from its own copy of what stationmaster knows |
 | `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets |
-| `server` | Serves HTTP with limits on connections, headers and bodies, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
+| `server` | Serves HTTP with limits on connections, headers, bodies and clients that stop reading, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
 | `client` | Sends over `http` and `https`, trusting the system's certificates |
 | `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component |
 | `identity` | Names, private keys, and the signed tokens with which a caller proves who it is |

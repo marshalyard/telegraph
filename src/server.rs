@@ -17,6 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
 use crate::metrics;
+use crate::taken::Taken;
 
 /// Every answer is held in memory whole.
 pub type Reply = Response<Full<Bytes>>;
@@ -24,11 +25,14 @@ pub type Reply = Response<Full<Bytes>>;
 type Problem = Box<dyn std::error::Error + Send + Sync>;
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take nothing of its answer.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounds the request line and headers, give or take what arrives at once.
 const MAX_HEAD: usize = 64 * 1024;
 
 /// Answers requests with `handle` until `stop` completes, then returns once those in progress have
-/// been answered. At most `connections` are served at once, and more wait to be accepted.
+/// been answered. At most `connections` are served at once, and more wait to be accepted. A client that
+/// takes nothing of its answer for 30 seconds is disconnected, so that it does not keep one.
 ///
 /// The task of a request is dropped if its caller leaves. An answer that is sent bit by bit counts as
 /// in progress until its end, so it has to be ended when stopping.
@@ -91,7 +95,8 @@ where
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
         .max_buf_size(MAX_HEAD);
-    let mut connection = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
+    let stream = TokioIo::new(Taken::new(stream, SEND_TIMEOUT));
+    let mut connection = std::pin::pin!(builder.serve_connection(stream, service));
     // An error here is the client going away or not speaking HTTP.
     tokio::select! {
         _ = connection.as_mut() => {}

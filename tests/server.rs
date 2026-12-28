@@ -14,13 +14,17 @@ struct Running {
     server: JoinHandle<()>,
 }
 
-/// `/slow` takes a while, and a body may have 5 bytes and take 300 ms.
+/// `/slow` takes a while, and `/large` is more than fits on the way to a client. A body may have 5 bytes
+/// and take 300 ms.
 async fn handle(request: Request<Incoming>) -> Reply {
     if let Some(answer) = operate(&request, || Err("full".into()), || "a 1\n".into()) {
         return answer;
     }
     if request.uri().path() == "/slow" {
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if request.uri().path() == "/large" {
+        return answer(StatusCode::OK, &"x".repeat(50_000_000));
     }
     match read(request.into_body(), 5, Duration::from_millis(300)).await {
         Ok(body) => answer(StatusCode::OK, std::str::from_utf8(&body).unwrap()),
@@ -135,6 +139,22 @@ async fn a_client_that_sends_no_request_is_disconnected() {
     rest(open(address, "GET / HT").await).await;
     let took = start.elapsed().as_secs();
     assert!((9..15).contains(&took), "{took}");
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_disconnected() {
+    let running = start(1).await;
+    let request = "GET /large HTTP/1.1\r\nhost: x\r\n\r\n";
+    let stuck = open(&running.address, request).await;
+    let since = Instant::now();
+    // It has the only connection.
+    let next = send(&running.address, "GET", "/healthz", "\r\n");
+    let next = tokio::time::timeout(Duration::from_secs(60), next).await;
+    assert!(next.expect("no answer").starts_with("HTTP/1.1 200 "));
+    let waited = since.elapsed();
+    let expected = Duration::from_secs(29)..Duration::from_secs(40);
+    assert!(expected.contains(&waited), "{waited:?}");
+    drop(stuck);
 }
 
 #[tokio::test]
