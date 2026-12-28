@@ -13,6 +13,8 @@ pub mod live;
 pub mod metrics;
 pub mod process;
 pub mod server;
+#[cfg(feature = "store")]
+pub mod store;
 mod taken;
 pub mod tenant;
 #[cfg(feature = "testing")]

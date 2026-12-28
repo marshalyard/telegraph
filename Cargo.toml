@@ -13,6 +13,8 @@ publish = false
 [features]
 # A stationmaster for the tests of components.
 testing = []
+# The SQLite file of a component that keeps what was declared.
+store = ["dep:rusqlite"]
 
 [dependencies]
 bytes = "1"
@@ -24,6 +26,8 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 jsonwebtoken = { version = "12", default-features = false }
 ring = "0.17"
+# SQLite is compiled in, so that there is nothing to install.
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint", "serde_json"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -37,6 +41,10 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "rt-multi-thread"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[[test]]
+name = "store"
+required-features = ["store"]
 
 [[test]]
 name = "guard"
