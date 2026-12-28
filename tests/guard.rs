@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
 use http::header::AUTHORIZATION;
 use http::HeaderMap;
+use ring::signature::Ed25519KeyPair;
 use serde_json::{json, Value};
 use telegraph::access::{Ask, Decision};
 use telegraph::guard::{component, Entry, Guard, Refusals, Rules, Settings};
-use telegraph::identity::{Identity, Key, Name, HEADER, SHORT};
+use telegraph::identity::{Identity, Key, Name, HEADER, SHORT, SIGN_IN};
 use telegraph::metrics::Text;
 use telegraph::testing::{signs, Stationmaster, TIMES};
 use tokio::task::JoinHandle;
@@ -95,6 +97,22 @@ impl Station {
         let pointsman = signs(&self.pointsman, &[("pointsman", "destination")]);
         self.set("stationmaster::component/pointsman", &pointsman);
     }
+}
+
+/// A token of the account for roundhouse, with these times.
+fn signed(station: &Station, mut claims: Value) -> String {
+    let name = station.ci.name.as_str();
+    claims["iss"] = json!(name);
+    claims["sub"] = json!(name);
+    claims["aud"] = json!([component("roundhouse").unwrap()]);
+    let key = station.ci.key.public().to_string();
+    let header = json!({"alg": "EdDSA", "typ": "marshalyard+jwt", "kid": key});
+    let encode = |value: &Value| BASE64_URL_SAFE_NO_PAD.encode(value.to_string());
+    let text = format!("{}.{}", encode(&header), encode(&claims));
+    let file = station.folder.path().join(name.replace([':', '/'], "-"));
+    let pair = Ed25519KeyPair::from_pkcs8(&std::fs::read(file).unwrap()).unwrap();
+    let signature = BASE64_URL_SAFE_NO_PAD.encode(pair.sign(text.as_bytes()));
+    format!("{text}.{signature}")
 }
 
 async fn until(what: &str, holds: impl Fn() -> bool) {
@@ -295,6 +313,47 @@ async fn a_token_is_taken_from_where_it_may_be() {
             .status(),
         401
     );
+}
+
+#[tokio::test]
+async fn an_account_signs_in() {
+    let mut station = Station::new().await;
+    let (guard, _run) = station.guard(&station.settings()).await;
+    let here = component("roundhouse").unwrap();
+    let token = |valid| station.ci.token(&station.ci.name, &[&here], valid);
+    let (hour, day) = (token(SIGN_IN), token(SIGN_IN * 24));
+    let status = |token: Option<&str>| match guard.signed_in(token) {
+        Ok(caller) => {
+            assert_eq!(caller.as_str(), "stationmaster:shop:account/ci");
+            200
+        }
+        Err(refusal) => refusal.status().as_u16(),
+    };
+    // Nobody is known yet, which will pass.
+    assert_eq!(status(Some(&hour)), 503);
+    station.shop().await;
+    station.settled().await;
+    assert_eq!(status(Some(&hour)), 200);
+    for wrong in [None, Some(""), Some("x"), Some(&*day)] {
+        assert_eq!(status(wrong), 401);
+    }
+    // One that has ended is no reason to wait, but to sign in again.
+    let ended = signed(&station, json!({"iat": 1000, "exp": 4600}));
+    let refusal = guard.signed_in(Some(&ended)).unwrap_err();
+    assert_eq!(refusal.status(), 401);
+    let mut headers = HeaderMap::from_iter([(HEADER, ended.parse().unwrap())]);
+    assert_eq!(guard.caller(&mut headers, true).unwrap_err().status(), 503);
+    // Everywhere else a minute is still the limit.
+    let mut headers = HeaderMap::from_iter([(HEADER, hour.parse().unwrap())]);
+    assert_eq!(guard.caller(&mut headers, true).unwrap_err().status(), 401);
+    // Its key is gone, so the hour is over.
+    station.remove("stationmaster:shop:account/ci");
+    station.settled().await;
+    assert_eq!(status(Some(&hour)), 401);
+    let mut text = Text::default();
+    guard.metrics("x", &mut text);
+    let unknown = "x_access_checks_total{result=\"unknown\"} 8\n";
+    assert!(text.finish().contains(unknown));
 }
 
 #[tokio::test]

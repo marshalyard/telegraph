@@ -9,7 +9,7 @@ use http::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use ring::signature::Ed25519KeyPair;
 use serde_json::{json, Value};
 use telegraph::identity::{
-    take, Caller, Identity, Key, Name, PublicKey, Refused, Signer, Signers, HEADER, SHORT,
+    take, Caller, Identity, Key, Name, PublicKey, Refused, Signer, Signers, HEADER, SHORT, SIGN_IN,
 };
 
 fn name(text: &str) -> Name {
@@ -273,6 +273,51 @@ fn a_wrong_time_is_told_apart() {
         setup.check(&hour),
         Err(Refused::Wrong("valid for too long"))
     );
+}
+
+#[test]
+fn only_an_account_signs_in_for_an_hour() {
+    let folder = tempfile::tempdir().unwrap();
+    let who = |text: &str| Identity {
+        name: name(text),
+        key: Arc::new(Key::open(&folder.path().join(text.replace(['/', ':'], "-"))).unwrap()),
+    };
+    let ci = who("stationmaster:shop:account/ci");
+    let ops = who("stationmaster::account/ops");
+    let others = [
+        who(ROUNDHOUSE),
+        who("roundhouse:shop:account/x"),
+        who("stationmaster:shop:role/x"),
+    ];
+    let signers = Signers::new([&ci, &ops].into_iter().chain(&others).map(|who| Signer {
+        name: who.name.clone(),
+        key: who.key.public().clone(),
+        speaks_for: Vec::new(),
+        longest: SHORT,
+    }));
+    let (here, there) = (name(POINTSMAN), name(ROUNDHOUSE));
+    let too_long = Err(Refused::Wrong("valid for too long"));
+    for who in [&ci, &ops] {
+        let hour = who.token(&who.name, &[&here], SIGN_IN);
+        let caller = signers.check_sign_in(&hour, &here).unwrap();
+        assert_eq!(caller.name, who.name);
+        // Where nobody signs in, it is no use, and for others neither.
+        assert_eq!(signers.check(&hour, &here), too_long);
+        let elsewhere = signers.check_sign_in(&hour, &there);
+        assert_eq!(elsewhere, Err(Refused::Wrong("meant for someone else")));
+        let longer = who.token(&who.name, &[&here], SIGN_IN + Duration::from_secs(1));
+        assert_eq!(signers.check_sign_in(&longer, &here), too_long);
+        let both = who.token(&who.name, &[&here, &there], SIGN_IN);
+        assert_eq!(signers.check_sign_in(&both, &here), too_long);
+        let short = who.token(&who.name, &[&here, &there], SHORT);
+        assert!(signers.check_sign_in(&short, &here).is_ok());
+    }
+    for who in &others {
+        let hour = who.token(&who.name, &[&here], SIGN_IN);
+        assert_eq!(signers.check_sign_in(&hour, &here), too_long);
+        let short = who.token(&who.name, &[&here], SHORT);
+        assert!(signers.check_sign_in(&short, &here).is_ok());
+    }
 }
 
 #[test]

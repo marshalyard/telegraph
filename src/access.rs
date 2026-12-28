@@ -89,6 +89,8 @@ pub enum Decision {
     Allowed(Rule),
     /// A component delivers to the target that it was given, which needs no policy.
     Delivery,
+    /// A function's code is fetched in its own name, which needs no policy within its tenant.
+    OwnCode,
     Denied(Rule),
     /// No policy of this tenant allows it. Across tenants, both have to.
     NothingAllows {
@@ -100,7 +102,7 @@ pub enum Decision {
 
 impl Decision {
     pub fn allowed(&self) -> bool {
-        matches!(self, Self::Allowed(_) | Self::Delivery)
+        matches!(self, Self::Allowed(_) | Self::Delivery | Self::OwnCode)
     }
 }
 
@@ -109,6 +111,7 @@ impl Display for Decision {
         match self {
             Self::Allowed(rule) => write!(to, "allowed by {rule}"),
             Self::Delivery => to.write_str("allowed, as it is a delivery to its target"),
+            Self::OwnCode => to.write_str("allowed, as a function may have code of its own tenant"),
             Self::Denied(rule) => write!(to, "denied by {rule}"),
             Self::NothingAllows { tenant } if tenant.is_empty() => {
                 to.write_str("no policy of the installation allows it")
@@ -225,6 +228,9 @@ impl Known {
                 Decision::NothingAllows { .. } if tenant == home && delivers(ask) => {
                     Decision::Delivery
                 }
+                Decision::NothingAllows { .. } if home == there && fetches(ask) => {
+                    Decision::OwnCode
+                }
                 says => says,
             }
         };
@@ -263,6 +269,14 @@ fn delivers(ask: &Ask<'_>) -> bool {
         ("pointsman", "destination") | ("gatehouse", "route")
     );
     makes_deliveries && !ask.caller.tenant().is_empty() && ask.action == "roundhouse:CallFunction"
+}
+
+/// roundhouse signs for a function to fetch its code. Asking every tenant for a policy that lets it would
+/// only be a way to forget it.
+fn fetches(ask: &Ask<'_>) -> bool {
+    (ask.caller.component(), ask.caller.kind()) == ("roundhouse", "function")
+        && !ask.caller.tenant().is_empty()
+        && ask.action == "goodshed:PullImage"
 }
 
 fn question(ask: &Ask<'_>, held: &HashSet<Name>) -> Result<(Request, Entities), String> {

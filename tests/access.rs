@@ -279,6 +279,47 @@ fn only_a_delivery_needs_no_policy() {
 }
 
 #[test]
+fn a_function_may_have_the_code_of_its_tenant() {
+    const PULL: &str = "goodshed:PullImage";
+    const CODE: &str = "goodshed:shop:repository/resize";
+    const FUNCTION: &str = "roundhouse:shop:function/resize";
+    let access = Access::default();
+    assert_eq!(decide(&access, FUNCTION, PULL, CODE), Decision::OwnCode);
+    for (caller, action, resource) in [
+        (FUNCTION, "goodshed:PushImage", CODE),
+        (FUNCTION, PULL, "goodshed:billing:repository/resize"),
+        ("roundhouse:billing:function/resize", PULL, CODE),
+        ("roundhouse::function/resize", PULL, CODE),
+        (
+            "roundhouse::function/resize",
+            PULL,
+            "goodshed::repository/resize",
+        ),
+        ("roundhouse:shop:other/resize", PULL, CODE),
+        ("pointsman:shop:function/resize", PULL, CODE),
+    ] {
+        let decision = decide(&access, caller, action, resource);
+        assert!(!decision.allowed(), "{caller} {action} {resource}");
+    }
+    // Another tenant's code needs the policies of both, so the rule does not stand for one of them.
+    let theirs = "goodshed:billing:repository/resize";
+    let policy = json!([{"effect": "allow", "principals": [FUNCTION], "actions": [PULL]}]);
+    let billing = name("stationmaster:billing:policy/share");
+    let policy = json!({"applies_to": {"resource": theirs}, "statements": policy});
+    access
+        .set_policy(&billing, &serde_json::from_value(policy).unwrap())
+        .unwrap();
+    assert_eq!(decide(&access, FUNCTION, PULL, theirs), nothing("shop"));
+    // A deny still holds.
+    let deny = json!([{"effect": "deny", "actions": [PULL], "resources": [CODE]}]);
+    set(&access, "no-code", json!("tenant"), deny).unwrap();
+    assert_eq!(
+        decide(&access, FUNCTION, PULL, CODE),
+        Decision::Denied(rule("no-code", 1))
+    );
+}
+
+#[test]
 fn groups_in_a_circle_do_no_harm() {
     let access = shop();
     let (a, b) = ("stationmaster:shop:group/a", "stationmaster:shop:group/b");

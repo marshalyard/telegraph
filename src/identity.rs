@@ -32,6 +32,9 @@ pub const HEADER: HeaderName = HeaderName::from_static("marshalyard-token");
 /// How long the token of a component is valid. It makes one for each request.
 pub const SHORT: Duration = Duration::from_secs(60);
 
+/// How long the token may be valid that an account signs in with, where a component lets it.
+pub const SIGN_IN: Duration = Duration::from_secs(60 * 60);
+
 /// How far two clocks may be apart.
 const LEEWAY: u64 = 60;
 /// Tells our tokens from any others.
@@ -305,6 +308,16 @@ impl Signers {
 
     /// Who sent this token to `audience`.
     pub fn check(&self, token: &str, audience: &Name) -> Result<Caller, Refused> {
+        self.checked(token, audience, false)
+    }
+
+    /// Like [`check`](Self::check), and an account may use one token for an hour, if it is for nobody
+    /// but `audience`. This is for tools that keep a password, such as `docker login`.
+    pub fn check_sign_in(&self, token: &str, audience: &Name) -> Result<Caller, Refused> {
+        self.checked(token, audience, true)
+    }
+
+    fn checked(&self, token: &str, audience: &Name, sign_in: bool) -> Result<Caller, Refused> {
         use Refused::Wrong;
         install();
         if token.len() > MAX_TOKEN {
@@ -332,7 +345,13 @@ impl Signers {
                 _ => Wrong("not valid"),
             })?;
         let claims = claims.claims;
-        if claims.exp.saturating_sub(claims.iat) > signer.longest.as_secs() {
+        let account = (signer.name.component(), signer.name.kind()) == ("stationmaster", "account");
+        let longest = if sign_in && account && claims.aud.len() == 1 {
+            signer.longest.max(SIGN_IN)
+        } else {
+            signer.longest
+        };
+        if claims.exp.saturating_sub(claims.iat) > longest.as_secs() {
             return Err(Wrong("valid for too long"));
         }
         let name: Name = claims.sub.parse().map_err(|_| Wrong("not a name"))?;

@@ -141,6 +141,12 @@ impl Rules {
         self.signers.with(|signers| signers.check(token, audience))
     }
 
+    /// Like [`caller`](Self::caller), and an account may use one token for an hour.
+    pub fn signed_in(&self, token: &str, audience: &Name) -> Result<Caller, Refused> {
+        self.signers
+            .with(|signers| signers.check_sign_in(token, audience))
+    }
+
     pub fn decide(&self, ask: &Ask<'_>) -> Decision {
         self.access.decide(ask)
     }
@@ -267,22 +273,42 @@ impl Guard {
     pub fn caller(&self, headers: &mut HeaderMap, bearer: bool) -> Result<Name, Reply> {
         let token = take(headers, bearer);
         self.usable()?;
-        let refuse = |status, text| {
-            self.unknown.fetch_add(1, Ordering::Relaxed);
-            Err(answer(status, text))
-        };
         let Some(token) = token else {
-            return refuse(StatusCode::UNAUTHORIZED, "a Marshalyard-Token is needed");
+            return Err(self.stranger("a Marshalyard-Token is needed"));
         };
-        match self.rules.caller(&token, &self.audience) {
-            Ok(caller) => Ok(caller.name),
-            Err(Refused::Wrong(_)) => refuse(StatusCode::UNAUTHORIZED, "the token is not valid"),
-            // The clock may be set right soon, and an event must not be lost until then.
-            Err(Refused::Time) => refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the token's time is not now: is the clock right?",
-            ),
-        }
+        self.rules
+            .caller(&token, &self.audience)
+            .map(|caller| caller.name)
+            .map_err(|refused| match refused {
+                Refused::Wrong(_) => self.stranger("the token is not valid"),
+                // The clock may be set right soon, and an event must not be lost until then.
+                Refused::Time => {
+                    self.unknown.fetch_add(1, Ordering::Relaxed);
+                    let text = "the token's time is not now: is the clock right?";
+                    answer(StatusCode::SERVICE_UNAVAILABLE, text)
+                }
+            })
+    }
+
+    /// Who sent a request, where people sign in with a token and use it for up to an hour. Each tool
+    /// sends it in its own way, so the component takes it out of the request.
+    pub fn signed_in(&self, token: Option<&str>) -> Result<Name, Reply> {
+        self.usable()?;
+        let Some(token) = token else {
+            return Err(self.stranger("a token is needed; sign in first"));
+        };
+        self.rules
+            .signed_in(token, &self.audience)
+            .map(|caller| caller.name)
+            .map_err(|refused| match refused {
+                Refused::Wrong(_) => self.stranger("the token is not valid"),
+                Refused::Time => self.stranger("the token has ended; sign in again"),
+            })
+    }
+
+    fn stranger(&self, text: &str) -> Reply {
+        self.unknown.fetch_add(1, Ordering::Relaxed);
+        answer(StatusCode::UNAUTHORIZED, text)
     }
 
     /// Whether a caller may do something, or the answer that refuses it. `trace` is for the log.
