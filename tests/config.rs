@@ -266,3 +266,32 @@ fn documents_are_read_one_by_one_with_their_lines() {
         "{problem}"
     );
 }
+
+#[test]
+fn the_signalbox_section_says_whom_to_follow() {
+    let key = telegraph::identity::Key::open(&tempfile::tempdir().unwrap().path().join("k"))
+        .unwrap()
+        .public()
+        .to_string();
+    let read = |url: &str, public_key: &str, connected: bool| {
+        let text = format!("url: '{url}'\npublic_key: '{public_key}'\n");
+        let file: telegraph::config::SignalboxFile = telegraph::config::parse(&text).unwrap();
+        let mut check = telegraph::config::Check::new(&|_| None);
+        let signalbox = check.signalbox(Some(file), connected);
+        check
+            .finish(signalbox)
+            .map_err(|problems| problems.to_string())
+    };
+    let signalbox = read("http://signalbox:8050", &key, true).unwrap().unwrap();
+    assert_eq!(signalbox.url.to_string(), "http://signalbox:8050/");
+    assert_eq!(signalbox.public_key.to_string(), key);
+
+    let alone = read("http://signalbox:8050", &key, false).unwrap_err();
+    assert!(
+        alone.contains("signalbox: needs the `stationmaster` section"),
+        "{alone}"
+    );
+    let wrong = read("signalbox", "no key", true).unwrap_err();
+    assert!(wrong.contains("signalbox.url"), "{wrong}");
+    assert!(wrong.contains("signalbox.public_key"), "{wrong}");
+}

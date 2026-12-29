@@ -9,7 +9,7 @@ way.
 |---|---|
 | `access` | Decides what a caller may do, with policies like those of AWS IAM, evaluated by Cedar |
 | `guard` | Knows who is calling a component and whether they may, from its own copy of what stationmaster knows |
-| `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets. Reads files of several documents |
+| `config` | Reads a YAML file with `${NAME}` and `${file:/path}`, and reports every mistake together without showing secrets. Reads files of several documents. Checks the sections that components share, and says whom to follow for `signalbox` |
 | `store` | With the feature `store`: the SQLite file of a component that keeps what was declared, with its record of changes |
 | `server` | Serves HTTP with limits on connections, headers, bodies and clients that stop reading, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
 | `client` | Sends over `http` and `https`, trusting the system's certificates, and asks a component's API as whoever runs a command |

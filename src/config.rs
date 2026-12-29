@@ -12,6 +12,9 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::client::http;
+use crate::connection::{Server, Times};
+use crate::identity::{Identity, PublicKey};
 use crate::{guard, tenant};
 
 /// Everything that is wrong with a config file.
@@ -212,6 +215,23 @@ impl<'a> Check<'a> {
         })
     }
 
+    /// The `signalbox` section, of a component that can be told what to run. It is `connected` if it has
+    /// the `stationmaster` section too, as it signs in with the same key.
+    pub fn signalbox(&mut self, raw: Option<SignalboxFile>, connected: bool) -> Option<Signalbox> {
+        let raw = raw?;
+        if !connected {
+            self.fail("signalbox", "needs the `stationmaster` section");
+        }
+        let url = self.url("signalbox.url", &raw.url);
+        let field = "signalbox.public_key";
+        let key = self.text(field, &raw.public_key)?.parse();
+        let key = key.map_err(|problem: String| self.fail(field, &problem));
+        Some(Signalbox {
+            url: url?,
+            public_key: key.ok()?,
+        })
+    }
+
     /// `None` when no endpoint is named: tracing is off.
     pub fn tracing(&mut self, raw: TracingFile) -> Option<Tracing> {
         let endpoint = self.url("tracing.endpoint", &raw.endpoint?);
@@ -236,6 +256,37 @@ pub struct StationmasterFile {
     public_key: String,
     name: Option<String>,
     max_age: Option<String>,
+}
+
+/// The `signalbox` section as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalboxFile {
+    url: String,
+    public_key: String,
+}
+
+/// The server that says what a component runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signalbox {
+    pub url: Uri,
+    /// What it signs with.
+    pub public_key: PublicKey,
+}
+
+impl Signalbox {
+    /// What to give a [follower](crate::connection::Follower) of the component that signs as `me`.
+    pub fn to_follow(&self, me: Identity) -> std::io::Result<Server> {
+        let plain = self.url.scheme_str() == Some("http");
+        Ok(Server {
+            url: self.url.clone(),
+            client: http(!plain)?.0,
+            identity: me,
+            name: guard::component("signalbox").expect("a name"),
+            key: self.public_key.clone(),
+            times: Times::default(),
+        })
+    }
 }
 
 /// The `tracing` section as written.
