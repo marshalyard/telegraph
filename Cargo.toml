@@ -49,3 +49,7 @@ required-features = ["store"]
 [[test]]
 name = "guard"
 required-features = ["testing"]
+
+[[test]]
+name = "testing"
+required-features = ["testing"]

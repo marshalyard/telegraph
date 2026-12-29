@@ -18,7 +18,7 @@ way.
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |
 | `process` | Waits for the signals to reload and to stop |
-| `testing` | A stationmaster for the tests of components; needs the feature `testing` |
+| `testing` | A stationmaster for the tests of components, and a stand-in for any server that they follow; needs the feature `testing` |
 | `live` | Holds a value that a reload can replace while it is being read |
 | `tenant` | Names and addresses what belongs to a tenant: `shop/resize`, `/tenants/shop/functions/resize`. Says which names something new can have |
 

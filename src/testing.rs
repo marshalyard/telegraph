@@ -1,5 +1,5 @@
-//! A stationmaster for the tests of components, which holds whatever the test says. Only with the
-//! feature `testing`.
+//! A stationmaster for the tests of components, which holds whatever the test says, and a stand-in for
+//! any other server that they follow, such as signalbox. Only with the feature `testing`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use http::{Request, StatusCode};
 use http_body_util::Either;
 use hyper::body::Incoming;
+use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use crate::connection::{Claim, Feed, Times, CONNECT, REPORT};
+use crate::connection::{Claim, Feed, Id, Item, Times, CONNECT, REPORT};
 use crate::guard::{component, item_id, Entry};
 use crate::identity::{take, Identity, Key, Name, Signer, Signers, SHORT};
 use crate::server::{answer, read, serve};
@@ -24,6 +25,15 @@ pub const TIMES: Times = Times {
     reconnect: (Duration::from_millis(5), Duration::from_millis(40)),
 };
 
+/// Ends what serves, when dropped.
+struct Serving(JoinHandle<()>);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// It stops when dropped.
 pub struct Stationmaster {
     folder: PathBuf,
@@ -31,14 +41,67 @@ pub struct Stationmaster {
     pub feed: Feed,
     pub address: String,
     revision: u64,
-    serving: JoinHandle<()>,
+    _serving: Serving,
 }
 
 impl Stationmaster {
     /// Serves the component called `name`, which has its key in `storage`. One is made if there is
     /// none. Keys of others are in `folder`.
     pub async fn new(name: &str, storage: &Path, folder: &Path, times: Times) -> Self {
-        let own = component("stationmaster").unwrap();
+        let server = Followed::new("stationmaster", name, storage, folder, times).await;
+        Self {
+            folder: folder.into(),
+            identity: server.identity,
+            feed: server.feed,
+            address: server.address,
+            revision: 0,
+            _serving: server._serving,
+        }
+    }
+
+    /// Someone with a key, which stationmaster only knows once it is [set](Self::set).
+    pub fn identity(&self, name: &str) -> Identity {
+        identity(&self.folder, name)
+    }
+
+    pub fn set(&mut self, name: &str, entry: &Entry) {
+        self.revision += 1;
+        let item = entry.item(&name.parse().unwrap(), self.revision).unwrap();
+        self.feed.set(item).unwrap();
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.revision += 1;
+        let id = item_id(&name.parse().unwrap());
+        self.feed.remove(&id, self.revision).unwrap();
+    }
+
+    /// Waits until the component has dealt with every change.
+    pub async fn settled(&self) {
+        heard(&self.feed, self.revision).await;
+    }
+}
+
+/// A server that a component follows, which says whatever the test says. It stops when dropped.
+pub struct Followed {
+    pub identity: Identity,
+    pub feed: Feed,
+    pub address: String,
+    revision: u64,
+    _serving: Serving,
+}
+
+impl Followed {
+    /// `server`, such as `signalbox`, followed by the component called `name`, which has its key in
+    /// `storage`. One is made if there is none. The server's own is in `folder`.
+    pub async fn new(
+        server: &str,
+        name: &str,
+        storage: &Path,
+        folder: &Path,
+        times: Times,
+    ) -> Self {
+        let own = component(server).unwrap();
         let identity = self::identity(folder, own.as_str());
         let to = component(name).unwrap();
         std::fs::create_dir_all(storage).unwrap();
@@ -75,46 +138,54 @@ impl Stationmaster {
             }
         };
         Self {
-            folder: folder.into(),
             identity,
             feed,
             address,
             revision: 0,
-            serving: tokio::spawn(serve(listener, 8, std::future::pending(), handle)),
+            _serving: Serving(tokio::spawn(serve(
+                listener,
+                8,
+                std::future::pending(),
+                handle,
+            ))),
         }
     }
 
-    /// Someone with a key, which stationmaster only knows once it is [set](Self::set).
-    pub fn identity(&self, name: &str) -> Identity {
-        identity(&self.folder, name)
-    }
-
-    pub fn set(&mut self, name: &str, entry: &Entry) {
+    pub fn set(&mut self, kind: &str, name: &str, spec: Value) {
         self.revision += 1;
-        let item = entry.item(&name.parse().unwrap(), self.revision).unwrap();
+        let item = Item {
+            id: id(kind, name),
+            revision: self.revision,
+            spec,
+        };
         self.feed.set(item).unwrap();
     }
 
-    pub fn remove(&mut self, name: &str) {
+    pub fn remove(&mut self, kind: &str, name: &str) {
         self.revision += 1;
-        let id = item_id(&name.parse().unwrap());
-        self.feed.remove(&id, self.revision).unwrap();
+        self.feed.remove(&id(kind, name), self.revision).unwrap();
     }
 
-    /// Waits until the component has dealt with every change.
+    /// Waits until the component has heard every change. What it refuses or still works on is then in
+    /// `feed.seen()`.
     pub async fn settled(&self) {
-        let start = Instant::now();
-        while self.feed.seen().revision != Some(self.revision) {
-            let within = Duration::from_secs(60);
-            assert!(start.elapsed() < within, "the component never followed");
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        heard(&self.feed, self.revision).await;
     }
 }
 
-impl Drop for Stationmaster {
-    fn drop(&mut self) {
-        self.serving.abort();
+fn id(kind: &str, name: &str) -> Id {
+    Id {
+        kind: kind.into(),
+        name: name.into(),
+    }
+}
+
+async fn heard(feed: &Feed, revision: u64) {
+    let start = Instant::now();
+    while feed.seen().revision != Some(revision) {
+        let within = Duration::from_secs(60);
+        assert!(start.elapsed() < within, "the component never followed");
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
