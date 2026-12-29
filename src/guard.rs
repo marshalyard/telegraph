@@ -5,7 +5,7 @@
 //! stationmaster, and nothing stops when it is down.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
+use std::future::{pending, Future};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,11 +15,12 @@ use std::time::{Duration, Instant, SystemTime};
 use http::header::WWW_AUTHENTICATE;
 use http::{HeaderMap, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::access::{Access, Ask, Decision, Policy};
 use crate::client;
 use crate::connection::{Apply, Follower, Id, Item, Progress, Server, Status, Times};
+use crate::deletion::{self, Deletions};
 use crate::identity::{take, Caller, Identity, Key, Name, PublicKey, Refused, Signer, Signers};
 use crate::live::Live;
 use crate::metrics::Text;
@@ -230,6 +231,29 @@ impl Guard {
         storage: &Path,
         times: Times,
     ) -> io::Result<(Self, impl Future<Output = ()> + Send)> {
+        Self::follow(component, settings, storage, times, None).await
+    }
+
+    /// The same, for a component that keeps something of tenants: it learns from `deletions` which to
+    /// remove. A component opened without cannot, and says so to stationmaster.
+    pub async fn open_removing(
+        component: &str,
+        settings: &Settings,
+        storage: &Path,
+        times: Times,
+        deletions: &Deletions,
+    ) -> io::Result<(Self, impl Future<Output = ()> + Send)> {
+        let deletions = Some(deletions.clone());
+        Self::follow(component, settings, storage, times, deletions).await
+    }
+
+    async fn follow(
+        component: &str,
+        settings: &Settings,
+        storage: &Path,
+        times: Times,
+        deletions: Option<Deletions>,
+    ) -> io::Result<(Self, impl Future<Output = ()> + Send)> {
         let audience = self::component(component).map_err(io::Error::other)?;
         let own = settings.name.as_deref().unwrap_or(component);
         let identity = Identity {
@@ -248,7 +272,13 @@ impl Guard {
         let copy = storage.join("stationmaster.json");
         let changed = std::fs::metadata(&copy).and_then(|copy| copy.modified());
         let rules = Arc::<Rules>::default();
-        let follower = Follower::open(server, copy, Copy(rules.clone())).await?;
+        let ended = deletions.as_ref().and_then(Deletions::to_hear);
+        let apply = Copy {
+            rules: rules.clone(),
+            deletions,
+            ended,
+        };
+        let follower = Follower::open(server, copy, apply).await?;
         let guard = Self {
             audience,
             identity,
@@ -395,17 +425,42 @@ fn challenged(refusal: Reply, bearer: bool) -> Reply {
     }
 }
 
-struct Copy(Arc<Rules>);
+struct Copy {
+    rules: Arc<Rules>,
+    deletions: Option<Deletions>,
+    ended: Option<mpsc::UnboundedReceiver<String>>,
+}
 
 impl Apply for Copy {
     async fn set(&mut self, item: &Item) -> Result<Progress, String> {
+        if item.id.kind == deletion::KIND {
+            let problem = "this component cannot remove what a tenant had";
+            let deletions = self.deletions.as_ref().ok_or(problem)?;
+            let tenant = item.spec["deletion"].as_str().ok_or("it names no tenant")?;
+            return deletions.progress(tenant);
+        }
         let entry = Entry::deserialize(&item.spec).map_err(|problem| problem.to_string())?;
-        self.0.set(&item.id.name.parse()?, entry)?;
+        self.rules.set(&item.id.name.parse()?, entry)?;
         Ok(Progress::Done)
     }
 
     async fn remove(&mut self, id: &Id) -> Result<Progress, String> {
-        self.0.remove(&id.name.parse()?);
+        // A deletion is told for good, and if it were not, there would be nothing to take back.
+        if id.kind != deletion::KIND {
+            self.rules.remove(&id.name.parse()?);
+        }
         Ok(Progress::Done)
+    }
+
+    async fn ended(&mut self) -> Id {
+        let tenant = match &mut self.ended {
+            Some(ended) => ended.recv().await,
+            None => None,
+        };
+        let name = tenant.and_then(|tenant| deletion::item(&tenant, 0).ok());
+        match name {
+            Some(item) => item.id,
+            None => pending().await,
+        }
     }
 }

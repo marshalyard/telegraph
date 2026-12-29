@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::connection::{Claim, Feed, Id, Item, Times, CONNECT, REPORT};
+use crate::deletion;
 use crate::guard::{component, item_id, Entry};
 use crate::identity::{take, Identity, Key, Name, Signer, Signers, SHORT};
 use crate::server::{answer, read, serve};
@@ -74,6 +75,13 @@ impl Stationmaster {
         self.revision += 1;
         let id = item_id(&name.parse().unwrap());
         self.feed.remove(&id, self.revision).unwrap();
+    }
+
+    /// Tells the component that this tenant was deleted.
+    pub fn delete_tenant(&mut self, tenant: &str) {
+        self.revision += 1;
+        let item = deletion::item(tenant, self.revision).unwrap();
+        self.feed.set(item).unwrap();
     }
 
     /// Waits until the component has dealt with every change.

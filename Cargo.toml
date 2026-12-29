@@ -51,5 +51,9 @@ name = "guard"
 required-features = ["testing"]
 
 [[test]]
+name = "deletion"
+required-features = ["testing"]
+
+[[test]]
 name = "testing"
 required-features = ["testing"]
