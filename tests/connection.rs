@@ -16,8 +16,8 @@ use hyper::body::{Body, Frame, Incoming};
 use serde_json::json;
 use telegraph::client::http;
 use telegraph::connection::{
-    Apply, Claim, Feed, Follower, Id, Item, Progress, Server, Status, Stream, Times, CONNECT,
-    REPORT,
+    Apply, Claim, Feed, Follower, Health, Id, Item, Progress, Server, Status, Stream, Times, Total,
+    Usage, Used, CONNECT, REPORT,
 };
 use telegraph::identity::{take, Identity, Key, Signer, Signers, HEADER, SHORT};
 use telegraph::server::{answer, read, serve};
@@ -303,6 +303,19 @@ async fn patient(address: &str, folder: &Path, yard: Yard) -> Component {
 }
 
 async fn component_with(address: &str, folder: &Path, yard: Yard, times: Times) -> Component {
+    telling(address, folder, yard, times, None).await
+}
+
+type Says = Box<dyn Fn() -> Health + Send + Sync>;
+
+/// One that also says how it is and what was used.
+async fn telling(
+    address: &str,
+    folder: &Path,
+    yard: Yard,
+    times: Times,
+    tells: Option<(Says, Usage)>,
+) -> Component {
     let server = Server {
         url: format!("http://{address}").parse().unwrap(),
         client: http(false).unwrap().0,
@@ -312,7 +325,10 @@ async fn component_with(address: &str, folder: &Path, yard: Yard, times: Times) 
         times,
     };
     let follower = Follower::open(server, folder.join("items.json"), yard.clone());
-    let follower = follower.await.unwrap();
+    let mut follower = follower.await.unwrap();
+    if let Some((health, usage)) = tells {
+        follower = follower.telling(health, usage);
+    }
     let status = follower.status();
     let task = tokio::spawn(follower.run());
     Component { yard, status, task }
@@ -701,10 +717,133 @@ async fn reports_are_understood_by_older_and_newer_ends() {
     // From a later one.
     let mut new = old;
     new["working"] = json!([{"kind": "function", "name": "two", "reason": "soon", "since": 1}]);
-    new["health"] = json!({"ready": true});
+    new["health"] = json!({"ready": true, "since": 1});
+    new["later"] = json!([1]);
     let answer = server.report(new.to_string().as_bytes());
     assert_eq!(answer.status(), StatusCode::NO_CONTENT);
     assert_eq!(working(&server), "two: soon");
+    assert!(server.seen().health.unwrap().ready);
+    assert_eq!(server.take_used(), []);
+}
+
+fn well(reason: &str) -> Health {
+    Health {
+        ready: reason.is_empty(),
+        reason: reason.into(),
+        version: "1.2.3".into(),
+    }
+}
+
+fn total(resource: &str, number: u64) -> Total {
+    Total {
+        tenant: "shop".into(),
+        resource: resource.into(),
+        measure: "calls".into(),
+        number,
+    }
+}
+
+/// What has arrived, until there is this many.
+async fn used(feed: &Feed, many: usize) -> Vec<Used> {
+    let mut all = Vec::new();
+    let start = Instant::now();
+    while all.len() < many {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "never: {many} totals"
+        );
+        all.extend(feed.take_used());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    all
+}
+
+fn totals(all: &[Used]) -> Vec<Total> {
+    all.iter().map(|one| one.total.clone()).collect()
+}
+
+/// A component that says it is well and counts in `usage`.
+async fn counting(address: &str, folder: &Path, usage: &Usage) -> Component {
+    let says: Says = Box::new(|| well(""));
+    let tells = Some((says, usage.clone()));
+    telling(address, folder, Yard::default(), TIMES, tells).await
+}
+
+#[tokio::test]
+async fn a_component_says_how_it_is() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "x")]);
+    let server = serving(&feed).await;
+    let reason = Arc::new(Mutex::new("starting".to_string()));
+    let own = reason.clone();
+    let says: Says = Box::new(move || well(&own.lock().unwrap()));
+    let tells = Some((says, Usage::default()));
+    let _c = telling(
+        &server.address,
+        folder.path(),
+        Yard::default(),
+        TIMES,
+        tells,
+    )
+    .await;
+    until("why not", || feed.seen().health == Some(well("starting"))).await;
+    reason.lock().unwrap().clear();
+    until("ready", || feed.seen().health == Some(well(""))).await;
+}
+
+#[tokio::test]
+async fn what_was_used_arrives_and_again_only_when_it_grows() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "x")]);
+    let server = serving(&feed).await;
+    let usage = Usage::default();
+    usage.add("shop", "function/one", "calls", 2);
+    let _c = counting(&server.address, folder.path(), &usage).await;
+    let first = used(&feed, 1).await;
+    assert_eq!(totals(&first), [total("function/one", 2)]);
+    a_while().await;
+    assert_eq!(feed.take_used(), []);
+
+    usage.add("shop", "function/one", "calls", 3);
+    let next = used(&feed, 1).await;
+    // The total of the same run, not what was added.
+    assert_eq!(totals(&next), [total("function/one", 5)]);
+    assert_eq!(next[0].run, first[0].run);
+    assert!(!first[0].run.is_empty());
+    assert_ne!(Usage::default().run(), Usage::default().run());
+}
+
+#[tokio::test]
+async fn every_total_is_sent_again_on_a_new_connection() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed_a = feed("a", 1, vec![item("one", 1, "x")]);
+    let server = serving(&feed_a).await;
+    let usage = Usage::default();
+    usage.add("shop", "function/one", "calls", 2);
+    let _c = counting(&server.address, folder.path(), &usage).await;
+    used(&feed_a, 1).await;
+    // The server may have lost it, as when a backup of it is restored.
+    assert!(feed_a
+        .connect(Some(&format!("nonce={}", "0".repeat(32))))
+        .status()
+        .is_success());
+    assert_eq!(totals(&used(&feed_a, 1).await), [total("function/one", 2)]);
+}
+
+#[tokio::test]
+async fn many_totals_arrive_in_several_reports() {
+    let folder = tempfile::tempdir().unwrap();
+    let feed = feed("a", 1, vec![item("one", 1, "x")]);
+    let server = serving(&feed).await;
+    let usage = Usage::default();
+    for number in 0..12_000 {
+        usage.add("shop", &format!("function/f{number}"), "calls", 1);
+    }
+    let _c = counting(&server.address, folder.path(), &usage).await;
+    // The server here takes no more than 1 MiB in one.
+    let all = used(&feed, 12_000).await;
+    let names: BTreeSet<_> = all.iter().map(|one| one.total.resource.clone()).collect();
+    assert_eq!(names.len(), 12_000);
 }
 
 fn c_revision(feed: &Feed) -> u64 {

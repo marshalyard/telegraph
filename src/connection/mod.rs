@@ -14,6 +14,7 @@
 
 mod feed;
 mod follow;
+mod usage;
 
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use crate::identity::Name;
 
 pub use feed::{Feed, Seen, Stream};
 pub use follow::{Apply, Follower, Progress, Server, Status};
+pub use usage::{Total, Usage, Used};
 
 /// Where a component connects, and where it reports.
 pub const CONNECT: &str = "/v1/connect";
@@ -90,6 +92,17 @@ enum Message {
     Alive {},
 }
 
+/// Whether a component can take work, as its `/readyz` says, and which version it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    pub ready: bool,
+    /// Why not. Empty when it is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default)]
+    pub version: String,
+}
+
 /// Everything that the server needs to know, so that a lost report is made good by the next.
 #[derive(Debug, Serialize, Deserialize)]
 struct Report {
@@ -100,6 +113,15 @@ struct Report {
     /// Left out by older components, and ignored by older servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     working: Vec<Refusal>,
+    /// This and what follows is also left out by older components, and by those that do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<Health>,
+    /// Of `usage`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    run: String,
+    /// The totals that changed since a report that arrived. There can be more in further reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    usage: Vec<Total>,
 }
 
 /// How long things may take. Both ends need the same.

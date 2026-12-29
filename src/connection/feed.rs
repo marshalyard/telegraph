@@ -13,7 +13,9 @@ use http::{HeaderValue, Response, StatusCode};
 use hyper::body::{Body, Frame};
 use tokio::sync::{mpsc, watch};
 
-use super::{digest, signed, Claim, Id, Item, Message, Refusal, Report, Times, MAX_LINE};
+use super::{
+    digest, signed, Claim, Health, Id, Item, Message, Refusal, Report, Times, Total, Used, MAX_LINE,
+};
 use crate::identity::{Key, Name};
 use crate::server::{answer, Reply};
 
@@ -62,6 +64,9 @@ struct State {
     revision: Option<u64>,
     refused: Vec<Refusal>,
     working: Vec<Refusal>,
+    health: Option<Health>,
+    /// The totals not yet taken, by run, tenant, resource and measure.
+    used: BTreeMap<(String, String, String, String), u64>,
 }
 
 /// What a server knows about a component.
@@ -74,6 +79,8 @@ pub struct Seen {
     pub refused: Vec<Refusal>,
     /// What it knows of and is not done with yet. What was there before goes on.
     pub working: Vec<Refusal>,
+    /// As of its last report that said it. A component that says nothing has none.
+    pub health: Option<Health>,
     /// It holds the state of another server, or a later one, and changes nothing until
     /// [`Feed::accept`].
     pub mismatch: Option<Claim>,
@@ -101,6 +108,8 @@ impl Feed {
             revision: None,
             refused: Vec::new(),
             working: Vec::new(),
+            health: None,
+            used: BTreeMap::new(),
         };
         Self(Arc::new(Shared {
             component,
@@ -260,6 +269,13 @@ impl Feed {
         state.revision = Some(report.held.revision);
         state.refused = report.refused;
         state.working = report.working;
+        state.health = report.health.or(state.health.take());
+        for total in report.usage {
+            let run = report.run.clone();
+            let key = (run, total.tenant, total.resource, total.measure);
+            let number = state.used.entry(key).or_default();
+            *number = total.number.max(*number);
+        }
         let differs = report.held.revision == state.now.revision
             && report.digest != digest(state.items.values())
             && !state.corrected;
@@ -272,6 +288,22 @@ impl Feed {
             self.wake();
         }
         answer(StatusCode::NO_CONTENT, "")
+    }
+
+    /// The totals that arrived since this was last called. Each is the whole of its run so far.
+    pub fn take_used(&self) -> Vec<Used> {
+        let used = std::mem::take(&mut self.state().used);
+        let used = used.into_iter();
+        used.map(|((run, tenant, resource, measure), number)| Used {
+            run,
+            total: Total {
+                tenant,
+                resource,
+                measure,
+                number,
+            },
+        })
+        .collect()
     }
 
     /// Lets this server replace what the component holds, although it came from another state. An
@@ -290,6 +322,7 @@ impl Feed {
             revision: state.revision,
             refused: state.refused.clone(),
             working: state.working.clone(),
+            health: state.health.clone(),
             mismatch: state.mismatch.clone(),
         }
     }

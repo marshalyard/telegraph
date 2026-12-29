@@ -13,7 +13,7 @@ way.
 | `store` | With the feature `store`: the SQLite file of a component that keeps what was declared, with its record of changes |
 | `server` | Serves HTTP with limits on connections, headers, bodies and clients that stop reading, answers `/healthz`, `/readyz` and `/metrics`, and stops cleanly |
 | `client` | Sends over `http` and `https`, trusting the system's certificates, and asks a component's API as whoever runs a command |
-| `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component. Each item is done, refused, or still worked on |
+| `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component. Each item is done, refused, or still worked on. A component can also say how it is and what was used |
 | `identity` | Names, private keys, and the signed tokens with which a caller proves who it is |
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |

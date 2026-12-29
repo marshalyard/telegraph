@@ -17,7 +17,8 @@ use tokio::sync::watch;
 use tokio::time::{sleep_until, timeout, Instant};
 
 use super::{
-    digest, signed, Claim, Id, Item, Message, Refusal, Report, Times, CONNECT, MAX_LINE, REPORT,
+    digest, signed, Claim, Health, Id, Item, Message, Refusal, Report, Times, Usage, CONNECT,
+    MAX_LINE, REPORT,
 };
 use crate::client::{self, Http};
 use crate::files;
@@ -26,6 +27,9 @@ use crate::trace::random;
 
 /// For the server to answer; what follows a connection's head may take forever.
 const ANSWER: Duration = Duration::from_secs(10);
+
+/// The most totals in one report, so that no report is too large for the server.
+const TOTALS: usize = 5_000;
 
 /// More than a signature and a space take.
 const SIGNATURE: usize = 100;
@@ -102,6 +106,13 @@ pub struct Follower<A> {
     working: BTreeMap<Id, String>,
     retry_at: Instant,
     status: watch::Sender<Status>,
+    telling: Option<Telling>,
+}
+
+/// What a component says of itself, besides its items.
+struct Telling {
+    health: Box<dyn Fn() -> Health + Send + Sync>,
+    usage: Usage,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -134,6 +145,7 @@ impl<A: Apply> Follower<A> {
             refused: BTreeMap::new(),
             working: BTreeMap::new(),
             status: watch::channel(Status::default()).0,
+            telling: None,
         };
         for held in saved.items {
             follower.start(held).await;
@@ -170,6 +182,18 @@ impl<A: Apply> Follower<A> {
         if again {
             self.change(id, held.wanted).await;
         }
+    }
+
+    /// Also tells the server how this component is, and what was counted in `usage`, with each report.
+    /// `health` is asked every time, and must not take long.
+    pub fn telling(
+        mut self,
+        health: impl Fn() -> Health + Send + Sync + 'static,
+        usage: Usage,
+    ) -> Self {
+        let health = Box::new(health);
+        self.telling = Some(Telling { health, usage });
+        self
     }
 
     pub fn status(&self) -> watch::Receiver<Status> {
@@ -237,6 +261,9 @@ impl<A: Apply> Follower<A> {
             return Err("it did not greet first".into());
         };
         self.check(&server, replaces.as_ref())?;
+        if let Some(telling) = &self.telling {
+            telling.usage.forget();
+        }
         *connected = true;
         eprintln!("connected to {}", self.server.url);
         self.status.send_modify(|status| {
@@ -495,15 +522,36 @@ impl<A: Apply> Follower<A> {
             };
             all.iter().map(one).collect()
         };
-        let report = Report {
+        let mut report = Report {
             held,
             digest: digest(wanted),
             refused: with_reasons(&self.refused),
             working: with_reasons(&self.working),
+            health: None,
+            run: String::new(),
+            usage: Vec::new(),
         };
-        let body = serde_json::to_vec(&report).map_err(|problem| problem.to_string())?;
-        self.send(Method::POST, REPORT, body.into()).await?;
-        Ok(())
+        let mut totals = Vec::new();
+        if let Some(telling) = &self.telling {
+            report.health = Some((telling.health)());
+            report.run = telling.usage.run().into();
+            totals = telling.usage.changed();
+        }
+        // One report, or as many as the totals need.
+        let mut rest = totals.as_slice();
+        loop {
+            let (now, later) = rest.split_at(rest.len().min(TOTALS));
+            report.usage = now.to_vec();
+            let body = serde_json::to_vec(&report).map_err(|problem| problem.to_string())?;
+            self.send(Method::POST, REPORT, body.into()).await?;
+            if let Some(telling) = &self.telling {
+                telling.usage.arrived(now);
+            }
+            if later.is_empty() {
+                return Ok(());
+            }
+            rest = later;
+        }
     }
 
     async fn send(
