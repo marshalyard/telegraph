@@ -17,6 +17,7 @@ way.
 | `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component. Each item is done, refused, or still worked on. A component can also say how it is and what was used |
 | `identity` | Names, private keys, and the signed tokens with which a caller proves who it is |
 | `log` | Writes what a function prints and what a component says about its things, one line each with the time and the call |
+| `records` | Files of records with checksums that survive a crash |
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |
 | `process` | Waits for the signals to reload and to stop |

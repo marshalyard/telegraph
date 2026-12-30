@@ -14,6 +14,7 @@ pub mod live;
 pub mod log;
 pub mod metrics;
 pub mod process;
+pub mod records;
 pub mod server;
 #[cfg(feature = "store")]
 pub mod store;
