@@ -346,14 +346,14 @@ impl Exporter {
             Ok(()) => {
                 self.counts.exported.fetch_add(count, Ordering::Relaxed);
                 if self.failing {
-                    eprintln!("the trace collector is accepting spans again");
+                    crate::info!("the trace collector is accepting spans again");
                     self.failing = false;
                 }
             }
             Err(problem) => {
                 self.counts.dropped.fetch_add(count, Ordering::Relaxed);
                 if !self.failing {
-                    eprintln!("warning: cannot send spans to the collector: {problem}");
+                    crate::warn!("cannot send spans to the collector: {problem}");
                     self.failing = true;
                 }
             }

@@ -355,7 +355,7 @@ impl Guard {
         }
         self.denied.fetch_add(1, Ordering::Relaxed);
         if let Some(line) = self.refusals.line(ask, &decision, trace) {
-            eprintln!("{line}");
+            crate::info!("{line}");
         }
         Err(answer(StatusCode::FORBIDDEN, &refused(ask)))
     }

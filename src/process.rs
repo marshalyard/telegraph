@@ -50,8 +50,8 @@ impl Stop {
     pub async fn finish(&mut self, work: impl Future<Output = ()>, late: &str) {
         tokio::select! {
             () = work => {}
-            () = tokio::time::sleep(GRACE) => eprintln!("warning: still busy; {late}"),
-            () = self.asked() => eprintln!("stopping at once"),
+            () = tokio::time::sleep(GRACE) => crate::warn!("still busy; {late}"),
+            () = self.asked() => crate::info!("stopping at once"),
         }
     }
 }

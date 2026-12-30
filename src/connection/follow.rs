@@ -211,7 +211,7 @@ impl<A: Apply> Follower<A> {
                 wait = first;
             }
             if self.status.borrow().problem.as_ref() != Some(&problem) {
-                eprintln!("warning: not connected to {}: {problem}", self.server.url);
+                crate::warn!("not connected to {}: {problem}", self.server.url);
             }
             self.tell(Some(problem));
             // Between half and all of it, so that components do not all return at once.
@@ -265,7 +265,7 @@ impl<A: Apply> Follower<A> {
             telling.usage.forget();
         }
         *connected = true;
-        eprintln!("connected to {}", self.server.url);
+        crate::info!("connected to {}", self.server.url);
         self.status.send_modify(|status| {
             status.connected = true;
             status.lost = None;
@@ -350,7 +350,7 @@ impl<A: Apply> Follower<A> {
             return Ok(());
         };
         if replaces == Some(held) {
-            eprintln!("an operator accepted another state of the server");
+            crate::info!("an operator accepted another state of the server");
             return Ok(());
         }
         if held.identity != server.identity {
@@ -426,7 +426,7 @@ impl<A: Apply> Follower<A> {
     fn refuse(&mut self, id: &Id, reason: String) {
         self.working.remove(id);
         if self.refused.get(id) != Some(&reason) {
-            eprintln!("warning: {} {} was refused: {reason}", id.kind, id.name);
+            crate::warn!("{} {} was refused: {reason}", id.kind, id.name);
             self.refused.insert(id.clone(), reason);
         }
     }

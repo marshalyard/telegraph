@@ -47,6 +47,8 @@ struct Shared {
     now: Notify,
     sent: AtomicU64,
     dropped: AtomicU64,
+    /// The name of the component that sends.
+    own: String,
 }
 
 #[derive(Default)]
@@ -132,6 +134,10 @@ impl Shipper {
             now: Notify::new(),
             sent: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            own: match &identity {
+                Some(identity) => identity.name.to_string(),
+                None => format!("stationmaster::component/{service}"),
+            },
         });
         let sender = Sender {
             client,
@@ -165,6 +171,10 @@ impl Shipper {
         if queue.lines.len() >= BATCH {
             self.0.now.notify_one();
         }
+    }
+
+    pub(super) fn own(&self) -> &str {
+        &self.0.own
     }
 
     /// How many lines were sent and how many were dropped.

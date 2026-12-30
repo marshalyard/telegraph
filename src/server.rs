@@ -68,7 +68,7 @@ pub async fn serve<H, A, B>(
             }
             // Such as running out of file descriptors, which may pass.
             Err(problem) => {
-                eprintln!("warning: cannot accept a connection: {problem}");
+                crate::warn!("cannot accept a connection: {problem}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }

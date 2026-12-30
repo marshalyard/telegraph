@@ -19,6 +19,61 @@ static SHIPPER: OnceLock<Shipper> = OnceLock::new();
 pub fn send_to(shipper: Shipper) {
     let _ = SHIPPER.set(shipper);
 }
+/// Writes what a component says: to standard error as it reads, after `warning: ` or `error: `, and
+/// to logbook if [`send_to`] was called, as a line about `about` or about the component itself. It
+/// is what [`info!`](crate::info), [`warn!`](crate::warn) and [`error!`](crate::error) call.
+pub fn say(level: Level, about: Option<&str>, text: std::fmt::Arguments<'_>) {
+    let text = text.to_string();
+    if let Some(shipper) = SHIPPER.get() {
+        let line = Line {
+            level: Some(level),
+            ..Line::about(about.unwrap_or(shipper.own()))
+        };
+        shipper.push(&line, SystemTime::now(), &text);
+    }
+    let start = match level {
+        Level::Warn => "warning: ",
+        Level::Error => "error: ",
+        Level::Trace | Level::Debug | Level::Info => "",
+    };
+    // Not `eprintln!`, which panics when nobody reads the log any more.
+    let _ = writeln!(io::stderr(), "{start}{text}");
+}
+
+/// Says something about the component, or with `about: name,` first, about a thing that it looks
+/// after. Takes what [`format!`] takes.
+#[macro_export]
+macro_rules! info {
+    (about: $about:expr, $($text:tt)+) => {
+        $crate::log::say($crate::log::Level::Info, Some($about.as_ref()), format_args!($($text)+))
+    };
+    ($($text:tt)+) => {
+        $crate::log::say($crate::log::Level::Info, None, format_args!($($text)+))
+    };
+}
+
+/// Like [`info!`](crate::info), for something that is wrong and goes on.
+#[macro_export]
+macro_rules! warn {
+    (about: $about:expr, $($text:tt)+) => {
+        $crate::log::say($crate::log::Level::Warn, Some($about.as_ref()), format_args!($($text)+))
+    };
+    ($($text:tt)+) => {
+        $crate::log::say($crate::log::Level::Warn, None, format_args!($($text)+))
+    };
+}
+
+/// Like [`info!`](crate::info), for something that failed.
+#[macro_export]
+macro_rules! error {
+    (about: $about:expr, $($text:tt)+) => {
+        $crate::log::say($crate::log::Level::Error, Some($about.as_ref()), format_args!($($text)+))
+    };
+    ($($text:tt)+) => {
+        $crate::log::say($crate::log::Level::Error, None, format_args!($($text)+))
+    };
+}
+
 /// The most of a text that is written, in bytes.
 const MOST_TEXT: usize = 16 << 10;
 /// The most of a call, trace or event ID.

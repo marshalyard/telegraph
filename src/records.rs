@@ -109,8 +109,8 @@ pub fn recover(
         if !may_be_unfinished || written_after(path, scan.bytes, salt)? {
             return Err(corrupt(path, scan.bytes));
         }
-        eprintln!(
-            "warning: cutting {} bytes of an unfinished write from {}",
+        crate::warn!(
+            "cutting {} bytes of an unfinished write from {}",
             size - scan.bytes,
             path.display()
         );

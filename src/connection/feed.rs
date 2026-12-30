@@ -284,7 +284,7 @@ impl Feed {
         drop(state);
         self.tell();
         if differs {
-            eprintln!("warning: a component holds other items than it should; sending all of them");
+            crate::warn!("a component holds other items than it should; sending all of them");
             self.wake();
         }
         answer(StatusCode::NO_CONTENT, "")
