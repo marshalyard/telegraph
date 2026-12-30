@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::LINK;
+use http::HeaderMap;
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -105,6 +106,8 @@ pub struct Answer {
     pub text: String,
     /// The path of the rest, if a list has more.
     pub next: Option<String>,
+    /// What else the component says about the answer.
+    pub headers: HeaderMap,
 }
 
 impl Api {
@@ -131,6 +134,7 @@ impl Api {
         let answer = async {
             let answer = self.http.request(request).await.map_err(|p| describe(&p))?;
             let status = answer.status();
+            let headers = answer.headers().clone();
             let next = answer.headers().get(LINK).and_then(|link| {
                 let (next, _) = link.to_str().ok()?.strip_prefix('<')?.split_once('>')?;
                 Some(next.to_string())
@@ -138,7 +142,12 @@ impl Api {
             let body = Limited::new(answer.into_body(), MAX_ANSWER).collect().await;
             let body = body.map_err(|problem| problem.to_string())?.to_bytes();
             let text = String::from_utf8_lossy(&body).into_owned();
-            Ok(Answer { status, text, next })
+            Ok(Answer {
+                status,
+                text,
+                next,
+                headers,
+            })
         };
         let answer = tokio::time::timeout(TIMEOUT, answer).await;
         let answer = answer.unwrap_or_else(|_| Err("no answer in time".into()));

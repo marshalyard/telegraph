@@ -24,6 +24,8 @@ async fn a_request_is_signed_and_the_answer_comes_back() {
             let mut answer = reply(StatusCode::CONFLICT, &asked);
             let more = HeaderValue::from_static("</v1/things?after=b>; rel=\"next\"");
             if request.uri().path() == "/v1/things" {
+                let left = HeaderValue::from_static("true");
+                answer.headers_mut().insert("logbook-left-out", left);
                 answer.headers_mut().insert(LINK, more);
             }
             answer
@@ -41,6 +43,7 @@ async fn a_request_is_signed_and_the_answer_comes_back() {
     assert_eq!(answer.status, StatusCode::CONFLICT);
     assert_eq!(answer.text, r#"["PUT","/v1/things",true]"#);
     assert_eq!(answer.next.as_deref(), Some("/v1/things?after=b"));
+    assert_eq!(answer.headers["logbook-left-out"], "true");
     let answer = api.send(Method::GET, "/v1/one", "").await.unwrap();
     assert_eq!(answer.next, None);
 }
