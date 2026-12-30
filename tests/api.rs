@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use http::header::LINK;
 use http::{HeaderValue, Method, StatusCode};
+use http_body_util::BodyExt;
 use serde_json::json;
 use telegraph::client::{account, Api};
 use telegraph::identity::{Identity, Key, HEADER};
 use telegraph::server::{json as reply, serve};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[tokio::test]
@@ -46,6 +48,37 @@ async fn a_request_is_signed_and_the_answer_comes_back() {
     assert_eq!(answer.headers["logbook-left-out"], "true");
     let answer = api.send(Method::GET, "/v1/one", "").await.unwrap();
     assert_eq!(answer.next, None);
+}
+
+#[tokio::test]
+async fn an_answer_that_goes_on_is_read_as_it_comes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // It sends one part and never ends.
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut asked = [0; 4096];
+        let read = stream.read(&mut asked).await.unwrap();
+        let signed = String::from_utf8_lossy(&asked[..read]).contains(HEADER.as_str());
+        let part = if signed { "signed\n" } else { "no\n" };
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{part}\r\n",
+            part.len()
+        );
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let key = Key::open(&folder.path().join("key")).unwrap();
+    let identity = Identity {
+        name: "stationmaster::account/mira".parse().unwrap(),
+        key: Arc::new(key),
+    };
+    let api = Api::new(&url, "logbook", identity).unwrap();
+    let answer = api.open("/v1/lines?follow").await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let part = answer.into_body().frame().await.unwrap().unwrap();
+    assert_eq!(part.into_data().unwrap(), "signed\n");
 }
 
 #[test]

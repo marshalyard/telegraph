@@ -8,8 +8,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::LINK;
 use http::HeaderMap;
-use http::{Method, Request, StatusCode, Uri};
+use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
@@ -122,8 +123,12 @@ impl Api {
         })
     }
 
-    /// Sends one request, signed. An answer that refuses it is an answer too.
-    pub async fn send(&self, method: Method, path: &str, body: &str) -> Result<Answer, String> {
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: &str,
+    ) -> Result<Request<Full<Bytes>>, String> {
         let uri: Uri = format!("{}{path}", self.url)
             .parse()
             .map_err(|_| format!("{}{path} is not an address", self.url))?;
@@ -131,6 +136,25 @@ impl Api {
         *request.method_mut() = method;
         *request.uri_mut() = uri;
         *request.headers_mut() = self.identity.headers(&self.audience);
+        Ok(request)
+    }
+
+    /// Sends a signed `GET`, and gives the answer as soon as it starts, for one that goes on. The
+    /// time limit is for its start only: whoever reads it decides how long to wait for more.
+    pub async fn open(&self, path: &str) -> Result<Response<Incoming>, String> {
+        let request = self.request(Method::GET, path, "")?;
+        let answer = async {
+            let answer = self.http.request(request).await;
+            answer.map_err(|problem| describe(&problem))
+        };
+        let answer = tokio::time::timeout(TIMEOUT, answer).await;
+        let answer = answer.unwrap_or_else(|_| Err("no answer in time".into()));
+        answer.map_err(|problem| format!("{}: {problem}", self.url))
+    }
+
+    /// Sends one request, signed. An answer that refuses it is an answer too.
+    pub async fn send(&self, method: Method, path: &str, body: &str) -> Result<Answer, String> {
+        let request = self.request(method, path, body)?;
         let answer = async {
             let answer = self.http.request(request).await.map_err(|p| describe(&p))?;
             let status = answer.status();
