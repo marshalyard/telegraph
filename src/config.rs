@@ -232,6 +232,12 @@ impl<'a> Check<'a> {
         })
     }
 
+    /// The `logbook` section, checked.
+    pub fn logbook(&mut self, raw: LogbookFile) -> Option<Logbook> {
+        let url = self.url("logbook.url", &raw.url)?;
+        Some(Logbook { url })
+    }
+
     /// `None` when no endpoint is named: tracing is off.
     pub fn tracing(&mut self, raw: TracingFile) -> Option<Tracing> {
         let endpoint = self.url("tracing.endpoint", &raw.endpoint?);
@@ -287,6 +293,19 @@ impl Signalbox {
             times: Times::default(),
         })
     }
+}
+
+/// The `logbook` section as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogbookFile {
+    url: String,
+}
+
+/// Where lines go besides standard error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Logbook {
+    pub url: Uri,
 }
 
 /// The `tracing` section as written.

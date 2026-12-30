@@ -3,10 +3,22 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::trace::random;
 
+mod ship;
+
+pub use ship::Shipper;
+
+/// Where lines go besides standard error, once a component has said so.
+static SHIPPER: OnceLock<Shipper> = OnceLock::new();
+
+/// Sends every line that is written from now on to logbook too. Only the first call does anything.
+pub fn send_to(shipper: Shipper) {
+    let _ = SHIPPER.set(shipper);
+}
 /// The most of a text that is written, in bytes.
 const MOST_TEXT: usize = 16 << 10;
 /// The most of a call, trace or event ID.
@@ -22,6 +34,17 @@ pub enum Level {
 }
 
 impl Level {
+    /// OpenTelemetry's number for the level.
+    fn severity(self) -> u8 {
+        match self {
+            Self::Trace => 1,
+            Self::Debug => 5,
+            Self::Info => 9,
+            Self::Warn => 13,
+            Self::Error => 17,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Trace => "trace",
@@ -57,10 +80,15 @@ impl<'a> Line<'a> {
         }
     }
 
-    /// Writes `text` to standard error, as one line.
+    /// Writes `text` to standard error, as one line, and sends it to logbook if
+    /// [`send_to`] was called.
     pub fn write(&self, text: &str) {
+        let now = SystemTime::now();
+        if let Some(shipper) = SHIPPER.get() {
+            shipper.push(self, now, text);
+        }
         // Not `eprintln!`, which panics when nobody reads the log any more.
-        let _ = writeln!(io::stderr(), "{}", self.format(SystemTime::now(), text));
+        let _ = writeln!(io::stderr(), "{}", self.format(now, text));
     }
 
     /// The line as written, without its end. Whatever `about`, the IDs and the text hold, it stays
