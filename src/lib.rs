@@ -11,6 +11,7 @@ mod files;
 pub mod guard;
 pub mod identity;
 pub mod live;
+pub mod log;
 pub mod metrics;
 pub mod process;
 pub mod server;
