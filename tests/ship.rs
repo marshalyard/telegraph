@@ -94,6 +94,36 @@ async fn lines_wait_while_logbook_cannot_take_them() {
 }
 
 #[tokio::test]
+async fn lines_wait_until_logbook_knows_who_signs_them() {
+    let logbook = logbook().await;
+    // As before stationmaster has told of the component's key.
+    logbook.status.store(401, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity {
+        name: "stationmaster::component/roundhouse".parse().unwrap(),
+        key: Arc::new(Key::open(&dir.path().join("key")).unwrap()),
+    };
+    let shipper = logbook.shipper(Some(identity));
+    push(&shipper, ABOUT, "one");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(shipper.counts(), (0, 0));
+    logbook.status.store(200, Ordering::SeqCst);
+    shipper.flush().await;
+    assert_eq!(logbook.texts(), ["one"]);
+    assert_eq!(shipper.counts(), (1, 0));
+}
+
+#[tokio::test]
+async fn one_that_does_not_sign_is_never_known() {
+    let logbook = logbook().await;
+    logbook.status.store(401, Ordering::SeqCst);
+    let shipper = logbook.shipper(None);
+    push(&shipper, ABOUT, "one");
+    shipper.flush().await;
+    assert_eq!(shipper.counts(), (0, 1));
+}
+
+#[tokio::test]
 async fn what_logbook_refuses_is_not_sent_again() {
     let logbook = logbook().await;
     logbook.status.store(400, Ordering::SeqCst);

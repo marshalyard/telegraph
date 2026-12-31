@@ -315,7 +315,11 @@ impl Sender {
         let _ = tokio::time::timeout(ANSWER, body).await;
         if status.is_success() {
             Sent::Taken
-        } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        } else if status == StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+            // logbook may not have this component's key yet, as when it was just registered.
+            || (status == StatusCode::UNAUTHORIZED && self.identity.is_some())
+        {
             Sent::Failed(format!("status {status}"))
         } else {
             Sent::Refused(status)
