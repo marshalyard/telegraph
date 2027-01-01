@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,11 @@ use crate::taken::Taken;
 
 /// Every answer is held in memory whole.
 pub type Reply = Response<Full<Bytes>>;
+
+/// Who is at the other end of the connection. Among the extensions of each request that [`serve`]
+/// answers. Behind a proxy it is the proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer(pub SocketAddr);
 
 type Problem = Box<dyn std::error::Error + Send + Sync>;
 
@@ -59,8 +65,8 @@ pub async fn serve<H, A, B>(
             () = &mut stop => break,
         };
         match accepted {
-            Ok((stream, _)) => {
-                let connection = connection(stream, stopped.clone(), handle.clone());
+            Ok((stream, peer)) => {
+                let connection = connection(stream, Peer(peer), stopped.clone(), handle.clone());
                 tokio::spawn(async move {
                     connection.await;
                     drop(permit);
@@ -80,13 +86,18 @@ pub async fn serve<H, A, B>(
     let _ = free.acquire_many(all).await;
 }
 
-async fn connection<H, A, B>(stream: TcpStream, mut stopping: watch::Receiver<bool>, handle: H)
-where
+async fn connection<H, A, B>(
+    stream: TcpStream,
+    peer: Peer,
+    mut stopping: watch::Receiver<bool>,
+    handle: H,
+) where
     H: Fn(Request<Incoming>) -> A,
     A: Future<Output = Response<B>>,
     B: Body<Data = Bytes, Error: Into<Problem>> + 'static,
 {
-    let service = service_fn(move |request| {
+    let service = service_fn(move |mut request: Request<Incoming>| {
+        request.extensions_mut().insert(peer);
         let answer = handle(request);
         async move { Ok::<_, Infallible>(answer.await) }
     });

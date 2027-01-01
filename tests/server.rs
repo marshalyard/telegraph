@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use http::{Request, StatusCode};
 use hyper::body::Incoming;
-use telegraph::server::{answer, operate, read, same_token, serve, Reply};
+use telegraph::server::{answer, operate, read, same_token, serve, Peer, Reply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -179,4 +179,22 @@ fn only_the_same_token_is_the_same() {
     for wrong in ["", "ab", "abd", "abcd", "ABC"] {
         assert!(!same_token(wrong.as_bytes(), "abc"), "{wrong}");
     }
+}
+
+/// The other end of the connection is known to whoever answers, as a gateway tells it further.
+#[tokio::test]
+async fn a_request_says_who_is_at_the_other_end() {
+    async fn whoami(request: Request<Incoming>) -> Reply {
+        let peer = request.extensions().get::<Peer>().expect("set by serve");
+        answer(StatusCode::OK, &peer.0.to_string())
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(listener, 1, std::future::pending(), whoami));
+
+    let mut stream = TcpStream::connect(&address).await.unwrap();
+    let mine = stream.local_addr().unwrap().to_string();
+    let request = "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).await.unwrap();
+    assert!(rest(stream).await.ends_with(&mine));
 }
