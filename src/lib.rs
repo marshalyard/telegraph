@@ -13,6 +13,7 @@ pub mod identity;
 pub mod live;
 pub mod log;
 pub mod metrics;
+pub mod openapi;
 pub mod process;
 pub mod records;
 pub mod server;
