@@ -4,7 +4,7 @@ use http::{Request, StatusCode};
 use hyper::body::Incoming;
 use telegraph::server::{answer, operate, read, same_token, serve, Peer, Reply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -197,4 +197,35 @@ async fn a_request_says_who_is_at_the_other_end() {
     let request = "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
     stream.write_all(request.as_bytes()).await.unwrap();
     assert!(rest(stream).await.ends_with(&mine));
+}
+
+/// A component that only one other may use listens on a file, which has no address to come from.
+#[tokio::test]
+async fn a_socket_in_a_folder_is_served_too() {
+    async fn whoami(request: Request<Incoming>) -> Reply {
+        let peer = request.extensions().get::<Peer>();
+        answer(StatusCode::OK, &format!("{peer:?}"))
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("a.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let stopped = async {
+        let _ = stopped.await;
+    };
+    let server = tokio::spawn(serve(listener, 1, stopped, whoami));
+
+    let mut stream = UnixStream::connect(&path).await.unwrap();
+    let request = "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    assert!(
+        text.starts_with("HTTP/1.1 200 ") && text.ends_with("None"),
+        "{text}"
+    );
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    UnixStream::connect(&path).await.unwrap_err();
 }

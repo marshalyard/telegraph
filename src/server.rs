@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,8 @@ use hyper::body::{Body, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
 
 use crate::metrics;
@@ -24,9 +26,33 @@ use crate::taken::Taken;
 pub type Reply = Response<Full<Bytes>>;
 
 /// Who is at the other end of the connection. Among the extensions of each request that [`serve`]
-/// answers. Behind a proxy it is the proxy.
+/// answers on a port. Behind a proxy it is the proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peer(pub SocketAddr);
+
+/// Where connections come from: a port, or a file that only some programs can open.
+pub trait Listen: Send {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn next(&self) -> impl Future<Output = io::Result<(Self::Stream, Option<Peer>)>> + Send;
+}
+
+impl Listen for TcpListener {
+    type Stream = TcpStream;
+
+    async fn next(&self) -> io::Result<(TcpStream, Option<Peer>)> {
+        let (stream, peer) = self.accept().await?;
+        Ok((stream, Some(Peer(peer))))
+    }
+}
+
+impl Listen for UnixListener {
+    type Stream = UnixStream;
+
+    async fn next(&self) -> io::Result<(UnixStream, Option<Peer>)> {
+        Ok((self.accept().await?.0, None))
+    }
+}
 
 type Problem = Box<dyn std::error::Error + Send + Sync>;
 
@@ -43,7 +69,7 @@ const MAX_HEAD: usize = 64 * 1024;
 /// The task of a request is dropped if its caller leaves. An answer that is sent bit by bit counts as
 /// in progress until its end, so it has to be ended when stopping.
 pub async fn serve<H, A, B>(
-    listener: TcpListener,
+    listener: impl Listen,
     connections: usize,
     stop: impl Future<Output = ()>,
     handle: H,
@@ -58,7 +84,7 @@ pub async fn serve<H, A, B>(
     loop {
         let accepted = async {
             let permit = free.clone().acquire_owned().await;
-            (permit, listener.accept().await)
+            (permit, listener.next().await)
         };
         let (permit, accepted) = tokio::select! {
             accepted = accepted => accepted,
@@ -66,7 +92,7 @@ pub async fn serve<H, A, B>(
         };
         match accepted {
             Ok((stream, peer)) => {
-                let connection = connection(stream, Peer(peer), stopped.clone(), handle.clone());
+                let connection = connection(stream, peer, stopped.clone(), handle.clone());
                 tokio::spawn(async move {
                     connection.await;
                     drop(permit);
@@ -87,8 +113,8 @@ pub async fn serve<H, A, B>(
 }
 
 async fn connection<H, A, B>(
-    stream: TcpStream,
-    peer: Peer,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    peer: Option<Peer>,
     mut stopping: watch::Receiver<bool>,
     handle: H,
 ) where
@@ -97,7 +123,9 @@ async fn connection<H, A, B>(
     B: Body<Data = Bytes, Error: Into<Problem>> + 'static,
 {
     let service = service_fn(move |mut request: Request<Incoming>| {
-        request.extensions_mut().insert(peer);
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(peer);
+        }
         let answer = handle(request);
         async move { Ok::<_, Infallible>(answer.await) }
     });
