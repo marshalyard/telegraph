@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use http::{Request, StatusCode};
 use hyper::body::Incoming;
-use telegraph::server::{answer, operate, read, same_token, serve, Peer, Reply};
+use telegraph::server::{answer, operate, read, remove_hops, same_token, serve, Peer, Reply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::oneshot;
@@ -228,4 +228,30 @@ async fn a_socket_in_a_folder_is_served_too() {
     stop.send(()).unwrap();
     server.await.unwrap();
     UnixStream::connect(&path).await.unwrap_err();
+}
+
+#[test]
+fn what_is_about_one_connection_is_removed() {
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in [
+        ("connection", "close, X-Mine"),
+        ("connection", "content-length"),
+        ("x-mine", "1"),
+        ("keep-alive", "timeout=5"),
+        ("proxy-connection", "keep-alive"),
+        ("proxy-authorization", "Basic eDp5"),
+        ("proxy-authenticate", "Basic"),
+        ("te", "trailers"),
+        ("trailer", "x"),
+        ("transfer-encoding", "chunked"),
+        ("upgrade", "websocket"),
+        ("content-length", "5"),
+        ("authorization", "Bearer x"),
+    ] {
+        headers.append(name, value.parse().unwrap());
+    }
+    remove_hops(&mut headers);
+    let left: Vec<&str> = headers.keys().map(|name| name.as_str()).collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.contains(&"content-length") && left.contains(&"authorization"));
 }

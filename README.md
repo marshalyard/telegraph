@@ -21,6 +21,7 @@ way.
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |
 | `openapi` | Reads the OpenAPI document of an API, and what it says to marshalyard about each operation, so that the component that checks permissions and the one that serves it see the same |
+| `outside` | Where functions may send requests: reads addresses such as `https://api.example.com`, and looks up their hosts, refusing what is not on the public internet |
 | `process` | Waits for the signals to reload and to stop |
 | `testing` | A stationmaster for the tests of components, and a stand-in for any server that they follow; needs the feature `testing` |
 | `live` | Holds a value that a reload can replace while it is being read |

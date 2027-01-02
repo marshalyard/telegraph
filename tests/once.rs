@@ -68,3 +68,17 @@ async fn a_connection_that_closes_is_an_error() {
     drop(theirs);
     assert!(asked.await.unwrap().is_err());
 }
+
+/// As when a request is passed on, whose body is still coming.
+#[tokio::test]
+async fn any_body_can_be_sent() {
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    let body = Full::new(bytes::Bytes::from("hello")).map_err(|never| match never {});
+    let body = body.boxed_unsync();
+    let body: http_body_util::combinators::UnsyncBoxBody<_, std::io::Error> = body;
+    let asked = tokio::spawn(once(ours, Request::post("/").body(body).unwrap()));
+    read(&mut theirs).await;
+    let answer = b"HTTP/1.1 204 No Content\r\n\r\n";
+    theirs.write_all(answer).await.unwrap();
+    assert_eq!(asked.await.unwrap().unwrap().status(), 204);
+}

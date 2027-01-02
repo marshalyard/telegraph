@@ -10,7 +10,7 @@ use http::header::LINK;
 use http::HeaderMap;
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::client::conn::http1;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -66,12 +66,10 @@ pub fn http(needs_tls: bool) -> io::Result<(Http, bool)> {
 /// Sends one request over `stream`, which is used for nothing else and closes with the answer, or when
 /// whoever asked stops waiting. For what is not behind an address, such as a program behind a file.
 /// The answer is given as soon as it starts. Nothing is added to the request, and no time limit is set.
-pub async fn once<S>(
-    stream: S,
-    request: Request<Full<Bytes>>,
-) -> Result<Response<Incoming>, hyper::Error>
+pub async fn once<S, B>(stream: S, request: Request<B>) -> Result<Response<Incoming>, hyper::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: Body<Data: Send, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
 {
     let (mut send, connection) = http1::handshake(TokioIo::new(stream)).await?;
     // Ends with the answer, or when that is dropped.
