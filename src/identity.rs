@@ -15,13 +15,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use jsonwebtoken::crypto::{self, CryptoProvider, JwtSigner, JwtVerifier, KeyUtils};
-use jsonwebtoken::errors::{ErrorKind, Result as JwtResult};
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::signature::{Error as BadSignature, Signer as Sign, Verifier as Verify};
 use jsonwebtoken::{
-    decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation,
+    decode, decode_header, encode, Algorithm, DecodingKey, DecodingKeyKind, EncodingKey, Header,
+    Validation,
 };
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{
+    Ed25519KeyPair, KeyPair, RsaPublicKeyComponents, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
+    ED25519, RSA_PKCS1_2048_8192_SHA256,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::files;
@@ -127,7 +131,7 @@ impl Display for Name {
 pub struct PublicKey(String);
 
 impl PublicKey {
-    fn bytes(&self) -> Vec<u8> {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
         let digits = self.0.as_bytes().chunks(2);
         let byte = |pair| {
             std::str::from_utf8(pair)
@@ -419,18 +423,33 @@ fn now() -> u64 {
     since.map_or(0, |since| since.as_secs())
 }
 
-/// Has the token library use ring, as HTTPS does, and nothing but Ed25519.
-fn install() {
+/// Has the token library use ring, as HTTPS does. It signs with Ed25519 only, as we do. Others may use more.
+pub(crate) fn install() {
     static PROVIDER: CryptoProvider = CryptoProvider {
         signer_factory: |algorithm, key| {
-            only(algorithm)?;
+            if *algorithm != Algorithm::EdDSA {
+                return Err(ErrorKind::InvalidAlgorithm.into());
+            }
             let pair = Ed25519KeyPair::from_pkcs8(key.as_bytes());
             let pair = pair.map_err(|_| ErrorKind::InvalidKeyFormat)?;
             Ok(Box::new(Signing(pair)))
         },
         verifier_factory: |algorithm, key| {
-            only(algorithm)?;
-            Ok(Box::new(Checking(key.try_get_as_bytes()?.to_vec())))
+            // The key says which, so that a token cannot choose another use of it.
+            let key = match (algorithm, key.kind()) {
+                (Algorithm::EdDSA, DecodingKeyKind::SecretOrDer(key)) => {
+                    Public::Ed25519(key.clone())
+                }
+                (Algorithm::ES256, DecodingKeyKind::SecretOrDer(key)) => Public::P256(key.clone()),
+                (Algorithm::RS256, DecodingKeyKind::RsaModulusExponent { n, e }) => {
+                    Public::Rsa(RsaPublicKeyComponents {
+                        n: n.clone(),
+                        e: e.clone(),
+                    })
+                }
+                _ => return Err(ErrorKind::InvalidAlgorithm.into()),
+            };
+            Ok(Box::new(Checking(*algorithm, key)))
         },
         key_utils: KeyUtils::new_unimplemented(),
     };
@@ -439,13 +458,6 @@ fn install() {
         // Another one would mean that the program chose it.
         let _ = PROVIDER.install_default();
     });
-}
-
-fn only(algorithm: &Algorithm) -> JwtResult<()> {
-    match algorithm {
-        Algorithm::EdDSA => Ok(()),
-        _ => Err(ErrorKind::InvalidAlgorithm.into()),
-    }
 }
 
 struct Signing(Ed25519KeyPair);
@@ -462,18 +474,33 @@ impl JwtSigner for Signing {
     }
 }
 
-struct Checking(Vec<u8>);
+enum Public {
+    Ed25519(Vec<u8>),
+    /// A point on the curve, not compressed.
+    P256(Vec<u8>),
+    Rsa(RsaPublicKeyComponents<Vec<u8>>),
+}
+
+struct Checking(Algorithm, Public);
 
 impl Verify<Vec<u8>> for Checking {
     fn verify(&self, message: &[u8], signature: &Vec<u8>) -> Result<(), BadSignature> {
-        let key = UnparsedPublicKey::new(&ED25519, &self.0);
-        key.verify(message, signature)
-            .map_err(|_| BadSignature::new())
+        let checked = match &self.1 {
+            Public::Ed25519(key) => {
+                UnparsedPublicKey::new(&ED25519, key).verify(message, signature)
+            }
+            Public::P256(key) => {
+                UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key).verify(message, signature)
+            }
+            // Keys of fewer than 2048 bits are refused.
+            Public::Rsa(key) => key.verify(&RSA_PKCS1_2048_8192_SHA256, message, signature),
+        };
+        checked.map_err(|_| BadSignature::new())
     }
 }
 
 impl JwtVerifier for Checking {
     fn algorithm(&self) -> Algorithm {
-        Algorithm::EdDSA
+        self.0
     }
 }

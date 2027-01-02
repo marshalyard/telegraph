@@ -1,14 +1,16 @@
-//! A stationmaster for the tests of components, which holds whatever the test says, and a stand-in for
-//! any other server that they follow, such as signalbox. Only with the feature `testing`.
+//! A stationmaster for the tests of components, which holds whatever the test says, a stand-in for
+//! any other server that they follow, such as signalbox, and one where users of applications sign in.
+//! Only with the feature `testing`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http::{Request, StatusCode};
 use http_body_util::Either;
 use hyper::body::Incoming;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -16,6 +18,8 @@ use crate::connection::{Claim, Feed, Id, Item, Times, CONNECT, REPORT};
 use crate::deletion;
 use crate::guard::{component, item_id, Entry};
 use crate::identity::{take, Identity, Key, Name, Signer, Signers, SHORT};
+use crate::issuer::Issuer;
+use crate::outside::Origin;
 use crate::server::{answer, read, serve};
 
 /// Much shorter than in use, so that tests do not wait.
@@ -218,4 +222,126 @@ pub fn signs(who: &Identity, speaks_for: &[(&str, &str)]) -> Entry {
         }),
         ..Entry::default()
     }
+}
+
+/// Where users of an application sign in. It stops when dropped.
+pub struct Provider {
+    pub issuer: Issuer,
+    folder: PathBuf,
+    /// The newest is last, and signs.
+    keys: Arc<Mutex<Vec<(String, Key)>>>,
+    down: Arc<AtomicBool>,
+    asked: Arc<AtomicUsize>,
+    _serving: Serving,
+}
+
+impl Provider {
+    /// Its keys are kept in `folder`.
+    pub async fn new(folder: &Path) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let down = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let about = json!({ "issuer": url, "jwks_uri": format!("{url}/keys") }).to_string();
+        let (known, away, count) = (keys.clone(), down.clone(), asked.clone());
+        let handle = move |request: Request<Incoming>| {
+            let found = match request.uri().path() {
+                _ if away.load(Ordering::SeqCst) => None,
+                "/.well-known/openid-configuration" => Some(about.clone()),
+                "/keys" => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Some(published(&known.lock().unwrap()))
+                }
+                _ => None,
+            };
+            let answer = match found {
+                Some(document) => answer(StatusCode::OK, &document),
+                None => answer(StatusCode::SERVICE_UNAVAILABLE, ""),
+            };
+            async { answer }
+        };
+        let stop = std::future::pending();
+        let provider = Self {
+            issuer: url.parse().unwrap(),
+            folder: folder.into(),
+            keys,
+            down,
+            asked,
+            _serving: Serving(tokio::spawn(serve(listener, 64, stop, handle))),
+        };
+        provider.rotate();
+        provider
+    }
+
+    /// Where it is, which has to be allowed, as it is not on the public internet.
+    pub fn origin(&self) -> Origin {
+        self.issuer.origin().unwrap()
+    }
+
+    /// Signs with a new key from now on, and no longer publishes the old ones.
+    pub fn rotate(&self) {
+        let mut keys = self.keys.lock().unwrap();
+        let next = keys.last().map_or(0, |(id, _): &(String, Key)| {
+            id.parse::<usize>().unwrap() + 1
+        });
+        let port = self.issuer.as_str().rsplit(':').next().unwrap();
+        let file = self.folder.join(format!("provider-{port}-{next}"));
+        *keys = vec![(next.to_string(), Key::open(&file).unwrap())];
+    }
+
+    pub fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    /// How often its keys were fetched.
+    pub fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// A token that is valid for an hour, unless `claims` say otherwise. Those that are null are left out.
+    pub fn token(&self, claims: Value) -> String {
+        let id = self.keys.lock().unwrap().last().unwrap().0.clone();
+        self.sign(&json!({ "alg": "EdDSA", "typ": "JWT", "kid": id }), claims)
+    }
+
+    /// The same, with this header.
+    pub fn sign(&self, header: &Value, claims: Value) -> String {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut all = json!({ "iss": self.issuer.as_str(), "exp": now.as_secs() + 3600 });
+        let all = all.as_object_mut().unwrap();
+        all.extend(claims.as_object().unwrap().clone());
+        all.retain(|_, value| !value.is_null());
+        let all = serde_json::to_string(all).unwrap();
+        let content = format!(
+            "{}.{}",
+            base64(header.to_string().as_bytes()),
+            base64(all.as_bytes())
+        );
+        let keys = self.keys.lock().unwrap();
+        let signature = keys.last().unwrap().1.sign(content.as_bytes());
+        format!("{content}.{signature}")
+    }
+}
+
+fn published(keys: &[(String, Key)]) -> String {
+    let keys = keys.iter().map(|(id, key)| {
+        let x = base64(&key.public().bytes());
+        json!({ "kty": "OKP", "crv": "Ed25519", "use": "sig", "kid": id, "x": x })
+    });
+    json!({ "keys": keys.collect::<Vec<_>>() }).to_string()
+}
+
+/// As tokens have it: for addresses, and without padding.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for three in bytes.chunks(3) {
+        let byte = |at: usize| u32::from(three.get(at).copied().unwrap_or(0));
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for digit in 0..=three.len() {
+            text.push(DIGITS[(bits >> (18 - 6 * digit) & 63) as usize].into());
+        }
+    }
+    text
 }
