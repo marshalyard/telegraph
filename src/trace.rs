@@ -112,6 +112,8 @@ fn nanos() -> u64 {
 pub enum Kind {
     Server,
     Client,
+    /// A part of what the component does itself, such as waiting.
+    Internal,
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +407,7 @@ impl Exporter {
 
 fn span(span: &Span) -> Value {
     let kind = match span.kind {
+        Kind::Internal => 1,
         Kind::Server => 2,
         Kind::Client => 3,
     };

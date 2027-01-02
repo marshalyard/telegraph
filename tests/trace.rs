@@ -104,7 +104,7 @@ async fn a_span_that_is_dropped_is_recorded_as_unfinished() {
     let (address, received) = collector(StatusCode::OK).await;
     let tracer = tracer(&address, 1.0);
     // Starts a trace, which `sample: 1` always records.
-    let span = tracer.start_span("a", Kind::Server, None).unwrap();
+    let span = tracer.start_span("a", Kind::Internal, None).unwrap();
     assert!(!span.has_parent() && span.context().sampled);
     drop(span);
     tracer.flush().await;
@@ -112,6 +112,7 @@ async fn a_span_that_is_dropped_is_recorded_as_unfinished() {
     let span = &received[0].1["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
     assert_eq!(span["status"]["message"], "never finished");
     assert_eq!(span["parentSpanId"], Value::Null);
+    assert_eq!(span["kind"], 1);
 }
 
 #[tokio::test]

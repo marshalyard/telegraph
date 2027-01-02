@@ -339,6 +339,9 @@ fn record(line: &Line, time: SystemTime, text: &str, number: u64) -> Value {
         string("logbook.about", cut(line.about, MOST_ID)),
         json!({"key": "logbook.number", "value": {"intValue": number.to_string()}}),
     ];
+    if let Some(instance) = line.instance {
+        attributes.push(string("logbook.instance", cut(instance, MOST_ID)));
+    }
     if let Some(call) = line.call {
         attributes.push(string("logbook.call", cut(call, MOST_ID)));
     }

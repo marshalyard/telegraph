@@ -31,6 +31,7 @@ fn dates_are_right_at_the_edges() {
 fn what_is_known_about_the_call_is_on_the_line() {
     let line = Line {
         level: Some(Level::Error),
+        instance: Some("k3x9"),
         call: Some("9f2c"),
         trace: Some("4bf9"),
         event: Some("A-1042"),
@@ -38,8 +39,8 @@ fn what_is_known_about_the_call_is_on_the_line() {
     };
     assert_eq!(
         at(0, &line, "stopped"),
-        "1970-01-01T00:00:00.000Z roundhouse:shop:function/resize level=error call=9f2c \
-         trace=4bf9 event=A-1042: stopped"
+        "1970-01-01T00:00:00.000Z roundhouse:shop:function/resize level=error \
+         instance=k3x9 call=9f2c trace=4bf9 event=A-1042: stopped"
     );
 }
 

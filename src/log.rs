@@ -76,7 +76,7 @@ macro_rules! error {
 
 /// The most of a text that is written, in bytes.
 const MOST_TEXT: usize = 16 << 10;
-/// The most of a call, trace or event ID.
+/// The most of the ID of an instance, a call, a trace or an event.
 const MOST_ID: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,8 @@ pub struct Line<'a> {
     pub about: &'a str,
     /// Only if known.
     pub level: Option<Level>,
+    /// Which of several that run the same wrote it, such as one container of a function.
+    pub instance: Option<&'a str>,
     pub call: Option<&'a str>,
     pub trace: Option<&'a str>,
     /// The event that caused it.
@@ -129,6 +131,7 @@ impl<'a> Line<'a> {
         Self {
             about,
             level: None,
+            instance: None,
             call: None,
             trace: None,
             event: None,
@@ -157,6 +160,7 @@ impl<'a> Line<'a> {
         let level = self.level.map(Level::name);
         let fields = [
             ("level", level),
+            ("instance", self.instance),
             ("call", self.call),
             ("trace", self.trace),
             ("event", self.event),

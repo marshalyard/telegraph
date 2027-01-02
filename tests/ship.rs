@@ -27,6 +27,7 @@ async fn a_line_arrives_as_opentelemetry_has_it_and_signed() {
     let shipper = logbook.shipper(Some(identity.clone()));
     let line = Line {
         level: Some(Level::Error),
+        instance: Some("k3x9"),
         call: Some("9f2c"),
         trace: Some("0af7651916cd43dd8448eb211c80319c"),
         event: Some("A-1042"),
@@ -45,6 +46,7 @@ async fn a_line_arrives_as_opentelemetry_has_it_and_signed() {
     // As it was printed: whoever shows it makes it safe.
     assert_eq!(first["body"]["stringValue"], "stopped\u{1b}");
     assert_eq!(attribute(first, "logbook.about")["stringValue"], ABOUT);
+    assert_eq!(attribute(first, "logbook.instance")["stringValue"], "k3x9");
     assert_eq!(attribute(first, "logbook.call")["stringValue"], "9f2c");
     assert_eq!(attribute(first, "logbook.event")["stringValue"], "A-1042");
     assert_eq!(attribute(first, "logbook.number")["intValue"], "1");
