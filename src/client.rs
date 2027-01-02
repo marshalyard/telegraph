@@ -16,6 +16,7 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::guard::component;
@@ -28,9 +29,9 @@ const MAX_ANSWER: usize = 64 * 1024 * 1024;
 /// Sends over `http` and `https`, and keeps connections for the next request.
 pub type Http = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-/// The client, and whether it has any certificates to trust. `needs_tls` makes having none an
-/// error.
-pub fn http(needs_tls: bool) -> io::Result<(Http, bool)> {
+/// How TLS is spoken to servers, and whether there are any certificates to trust. `needs_tls` makes
+/// having none an error. [`http`] has this already; it is for connections that are opened in another way.
+pub fn tls(needs_tls: bool) -> io::Result<(ClientConfig, bool)> {
     // The system's certificates, so that an internal authority is trusted.
     let found = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
@@ -44,11 +45,18 @@ pub fn http(needs_tls: bool) -> io::Result<(Http, bool)> {
     // is a large C library; worth revisiting.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
-    let tls = rustls::ClientConfig::builder_with_provider(provider.into())
+    let tls = ClientConfig::builder_with_provider(provider.into())
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    Ok((tls, trusts_any))
+}
+
+/// The client, and whether it has any certificates to trust. `needs_tls` makes having none an
+/// error.
+pub fn http(needs_tls: bool) -> io::Result<(Http, bool)> {
+    let (tls, trusts_any) = tls(needs_tls)?;
     let mut connector = HttpConnector::new();
     connector.enforce_http(false);
     connector.set_nodelay(true);

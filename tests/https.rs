@@ -7,10 +7,10 @@ use http::Request;
 use http_body_util::{BodyExt, Full};
 use telegraph::client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 use tokio_rustls::rustls::{crypto, ServerConfig};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 // The only test in this file, as it sets variables for the whole process.
 #[test]
@@ -37,10 +37,21 @@ fn only_the_systems_certificates_are_trusted() {
         let refused = get(serve(&other).await).await.unwrap_err();
         let reason = client::describe(&refused);
         assert!(reason.contains("certificate"), "{reason}");
+
+        // Also on a connection that the caller opened.
+        let (tls, trusts_any) = client::tls(true).unwrap();
+        assert!(trusts_any);
+        let tls = TlsConnector::from(Arc::new(tls));
+        let open = async |port: u16| {
+            let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tls.connect("localhost".try_into().unwrap(), stream).await
+        };
+        open(serve(&trusted).await).await.unwrap();
+        open(serve(&other).await).await.unwrap_err();
     });
 
     std::fs::write(&path, "").unwrap();
-    assert!(client::http(true).is_err());
+    assert!(client::http(true).is_err() && client::tls(true).is_err());
     assert!(!client::http(false).unwrap().1);
 }
 
