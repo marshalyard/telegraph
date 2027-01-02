@@ -11,10 +11,12 @@ use http::HeaderMap;
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
+use hyper::client::conn::http1;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::guard::component;
 use crate::identity::{Identity, Key, Name};
@@ -59,6 +61,22 @@ pub fn http(needs_tls: bool) -> io::Result<(Http, bool)> {
         .pool_timer(TokioTimer::new())
         .build(connector);
     Ok((client, trusts_any))
+}
+
+/// Sends one request over `stream`, which is used for nothing else and closes with the answer, or when
+/// whoever asked stops waiting. For what is not behind an address, such as a program behind a file.
+/// The answer is given as soon as it starts. Nothing is added to the request, and no time limit is set.
+pub async fn once<S>(
+    stream: S,
+    request: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>, hyper::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send, connection) = http1::handshake(TokioIo::new(stream)).await?;
+    // Ends with the answer, or when that is dropped.
+    tokio::spawn(connection);
+    send.send_request(request).await
 }
 
 /// An error with its causes, which say what actually went wrong.
