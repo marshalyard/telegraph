@@ -270,27 +270,9 @@ impl Known {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Fetches the keys before someone needs them, in the background.
-    pub fn prepare(self: &Arc<Self>) {
-        if self.state().keys.is_none() {
-            self.refresh(self.times.retry);
-        }
-    }
-
-    /// What a token says, if the issuer made it for `audience` and it is valid now. This waits for keys if
-    /// there are none, or if the token's is not known.
-    pub async fn check(self: &Arc<Self>, token: &str, audience: &str) -> Result<Claims, Refused> {
-        let known = self.state().keys.clone();
-        if let Some(keys) = known {
-            let checked = keys.check(token, &self.issuer, audience);
-            if checked != Err(Refused::UnknownKey) {
-                self.refresh(self.times.refresh);
-                return checked;
-            }
-            self.fetch(self.times.unknown).await;
-        } else {
-            self.fetch(self.times.retry).await;
-        }
+    /// What a token says, going by the keys that are known now. With [`Refused::UnknownKey`] or
+    /// [`Refused::Unavailable`], [`check`](Self::check) may know more.
+    pub fn check_known(self: &Arc<Self>, token: &str, audience: &str) -> Result<Claims, Refused> {
         let (keys, why) = {
             let state = self.state();
             let why = state.tried.as_ref().and_then(|(_, why)| why.clone());
@@ -299,7 +281,24 @@ impl Known {
         let Some(keys) = keys else {
             return Err(Refused::Unavailable(why.unwrap_or_default()));
         };
-        keys.check(token, &self.issuer, audience)
+        let checked = keys.check(token, &self.issuer, audience);
+        if checked != Err(Refused::UnknownKey) && !self.is_recent(self.times.refresh) {
+            self.refresh();
+        }
+        checked
+    }
+
+    /// What a token says, if the issuer made it for `audience` and it is valid now. This waits for the
+    /// issuer if there are no keys, or if the token's is not known. Limit how many wait at once, and do
+    /// not let those wait for a place whose key is known.
+    pub async fn check(self: &Arc<Self>, token: &str, audience: &str) -> Result<Claims, Refused> {
+        let pause = match self.check_known(token, audience) {
+            Err(Refused::UnknownKey) => self.times.unknown,
+            Err(Refused::Unavailable(_)) => self.times.retry,
+            known => return known,
+        };
+        self.fetch(pause).await;
+        self.check_known(token, audience)
     }
 
     /// Whether it was last tried less than `pause` ago.
@@ -309,10 +308,11 @@ impl Known {
         tried.is_some_and(|(when, _)| when.elapsed() < pause)
     }
 
-    fn refresh(self: &Arc<Self>, pause: Duration) {
-        if !self.is_recent(pause) && self.fetching.try_lock().is_ok() {
+    /// In the background, unless it is being done.
+    fn refresh(self: &Arc<Self>) {
+        if self.fetching.try_lock().is_ok() {
             let known = self.clone();
-            tokio::spawn(async move { known.fetch(pause).await });
+            tokio::spawn(async move { known.fetch(known.times.refresh).await });
         }
     }
 

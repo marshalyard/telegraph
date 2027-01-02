@@ -358,14 +358,17 @@ async fn an_issuer_that_is_away() {
 }
 
 #[tokio::test]
-async fn keys_can_be_fetched_before_they_are_needed() {
+async fn whoever_has_a_known_key_does_not_wait() {
     let (provider, known, _dir) = setup().await;
-    known.prepare();
-    while provider.asked() == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    known.check(&provider.token(anna()), "shop").await.unwrap();
-    known.prepare();
+    let token = provider.token(anna());
+    let answer = known.check_known(&token, "shop");
+    assert!(matches!(answer, Err(Refused::Unavailable(_))), "{answer:?}");
+    assert_eq!(provider.asked(), 0);
+    known.check(&token, "shop").await.unwrap();
+    known.check_known(&token, "shop").unwrap();
+    provider.rotate();
+    let answer = known.check_known(&provider.token(anna()), "shop");
+    assert_eq!(answer, Err(Refused::UnknownKey));
     assert_eq!(provider.asked(), 1);
 }
 
