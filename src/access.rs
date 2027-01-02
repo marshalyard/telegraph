@@ -264,11 +264,14 @@ impl Known {
 /// What components deliver to. They sign only for what they were given, so the target is the right one.
 fn delivers(ask: &Ask<'_>) -> bool {
     let caller = (ask.caller.component(), ask.caller.kind());
-    let makes_deliveries = matches!(
-        caller,
-        ("pointsman", "destination") | ("gatehouse", "route")
+    let is_delivery = matches!(
+        (caller, ask.action),
+        (
+            ("pointsman", "destination") | ("gatehouse", "route"),
+            "roundhouse:CallFunction"
+        ) | (("gatehouse", "route"), "pointsman:SendEvent")
     );
-    makes_deliveries && !ask.caller.tenant().is_empty() && ask.action == "roundhouse:CallFunction"
+    is_delivery && !ask.caller.tenant().is_empty()
 }
 
 /// roundhouse signs for a function to fetch its code. Asking every tenant for a policy that lets it would

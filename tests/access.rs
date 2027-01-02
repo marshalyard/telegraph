@@ -279,6 +279,36 @@ fn only_a_delivery_needs_no_policy() {
 }
 
 #[test]
+fn a_route_may_send_events_to_its_own_tenant() {
+    const SEND: &str = "pointsman:SendEvent";
+    const EVENTS: &str = "pointsman:shop:events";
+    const ROUTE: &str = "gatehouse:shop:route/orders";
+    let access = Access::default();
+    assert_eq!(decide(&access, ROUTE, SEND, EVENTS), Decision::Delivery);
+    for (caller, action, resource) in [
+        // An event that is delivered could make the next one, without end.
+        ("pointsman:shop:destination/orders", SEND, EVENTS),
+        ("gatehouse:billing:route/orders", SEND, EVENTS),
+        (ROUTE, SEND, "pointsman:billing:events"),
+        ("gatehouse::route/orders", SEND, EVENTS),
+        ("gatehouse::route/orders", SEND, "pointsman::events"),
+        ("gatehouse:shop:host/orders", SEND, EVENTS),
+        ("roundhouse:shop:route/orders", SEND, EVENTS),
+        (ROUTE, "pointsman:PutSubscription", EVENTS),
+    ] {
+        let decision = decide(&access, caller, action, resource);
+        assert!(!decision.allowed(), "{caller} {action} {resource}");
+    }
+    // A deny still holds.
+    let deny = json!([{"effect": "deny", "actions": [SEND], "resources": [EVENTS]}]);
+    set(&access, "no-events", json!("tenant"), deny).unwrap();
+    assert_eq!(
+        decide(&access, ROUTE, SEND, EVENTS),
+        Decision::Denied(rule("no-events", 1))
+    );
+}
+
+#[test]
 fn a_function_may_have_the_code_of_its_tenant() {
     const PULL: &str = "goodshed:PullImage";
     const CODE: &str = "goodshed:shop:repository/resize";
