@@ -5,8 +5,18 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
 
-use http::Uri;
+use bytes::Bytes;
+use http::header::{ACCEPT, CONNECTION, HOST};
+use http::{Request, StatusCode, Uri};
+use http_body_util::{BodyExt, Empty, Limited};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
+
+use crate::client;
 
 /// The part of a URL that says which server it is for, such as `https://api.example.com`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -144,5 +154,71 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
         [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..] => false,
         // Nothing else was given out so far.
         [first, ..] => first & 0xe000 == 0x2000,
+    }
+}
+
+/// How long a [`Fetcher`] waits for one document.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Gets documents from addresses that someone else chose.
+pub struct Fetcher {
+    internal: Vec<Origin>,
+    tls: TlsConnector,
+}
+
+impl Fetcher {
+    /// What is in `internal` may be anywhere, and over `http`.
+    pub fn new(internal: &[Origin]) -> io::Result<Self> {
+        // Without certificates to trust, each `https` address fails and says so.
+        let (tls, _) = client::tls(false)?;
+        Ok(Self {
+            internal: internal.into(),
+            tls: TlsConnector::from(Arc::new(tls)),
+        })
+    }
+
+    /// The document at `address`, of at most `most` bytes. It follows no redirect, which could lead
+    /// anywhere.
+    pub async fn get(&self, address: &str, most: usize) -> Result<Bytes, String> {
+        let wrong = || format!("`{address}` is not an address");
+        let uri: Uri = address.parse().map_err(|_| wrong())?;
+        let origin = Origin::of(&uri).ok_or_else(wrong)?;
+        if !origin.is_https() && !self.internal.contains(&origin) {
+            return Err(format!("{address} is not https"));
+        }
+        let got = tokio::time::timeout(TIMEOUT, self.ask(&origin, &uri, most)).await;
+        let got = got.unwrap_or_else(|_| Err("no answer in time".into()));
+        got.map_err(|problem| format!("{address}: {problem}"))
+    }
+
+    async fn ask(&self, origin: &Origin, uri: &Uri, most: usize) -> Result<Bytes, String> {
+        let addresses = find(origin, &self.internal).await;
+        let addresses = addresses.map_err(|problem| problem.to_string())?;
+        // To what was checked, not to the name.
+        let stream = TcpStream::connect(&addresses[..]).await;
+        let stream = stream.map_err(|problem| problem.to_string())?;
+        let path = uri.path_and_query().map_or("/", |path| path.as_str());
+        let host = uri.authority().map_or("", |one| one.as_str());
+        let request = Request::get(path)
+            .header(HOST, host)
+            .header(ACCEPT, "application/json")
+            .header(CONNECTION, "close")
+            .body(Empty::<Bytes>::new());
+        let request = request.map_err(|problem| problem.to_string())?;
+        let answer = if origin.is_https() {
+            let name = origin.host.trim_matches(['[', ']']).to_string();
+            let name = ServerName::try_from(name).map_err(|problem| problem.to_string())?;
+            let stream = self.tls.connect(name, stream).await;
+            client::once(stream.map_err(|problem| problem.to_string())?, request).await
+        } else {
+            client::once(stream, request).await
+        };
+        let answer = answer.map_err(|problem| client::describe(&problem))?;
+        if answer.status() != StatusCode::OK {
+            return Err(format!("it answered {}", answer.status().as_u16()));
+        }
+        let body = Limited::new(answer.into_body(), most).collect().await;
+        let body = body.map_err(|problem| client::describe(&*problem))?;
+        Ok(body.to_bytes())
     }
 }

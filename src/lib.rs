@@ -10,6 +10,7 @@ pub mod deletion;
 mod files;
 pub mod guard;
 pub mod identity;
+pub mod issuer;
 pub mod live;
 pub mod log;
 pub mod metrics;

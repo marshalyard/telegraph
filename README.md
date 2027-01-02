@@ -16,14 +16,15 @@ way.
 | `client` | Sends over `http` and `https`, trusting the system's certificates, sends one request over a connection that is already open, such as to a file, has the TLS settings on their own, and asks a component's API as whoever runs a command |
 | `connection` | Keeps the items that a component holds the same as a server's: `Feed` in the server, `Follower` in the component. Each item is done, refused, or still worked on. A component can also say how it is and what was used |
 | `identity` | Names, private keys, and the signed tokens with which a caller proves who it is |
+| `issuer` | Checks the tokens of an application's users, which come from any OpenID Connect provider: fetches its keys, keeps them and follows their changes. These are not the tokens of `identity` |
 | `log` | Writes what a function prints and what a component says about its things, one line each with the time and the call, and sends them to logbook. `info!`, `warn!` and `error!` print what `eprintln!` would, and send it too. Lines wait, in bounded memory, while logbook cannot take them or does not know the component's key yet |
 | `records` | Files of records with checksums that survive a crash |
 | `trace` | Reads and writes `traceparent`, and sends spans to an OpenTelemetry collector |
 | `metrics` | Writes the Prometheus text format |
 | `openapi` | Reads the OpenAPI document of an API, and what it says to marshalyard about each operation, so that the component that checks permissions and the one that serves it see the same |
-| `outside` | Where functions may send requests: reads addresses such as `https://api.example.com`, and looks up their hosts, refusing what is not on the public internet |
+| `outside` | Where functions may send requests: reads addresses such as `https://api.example.com`, and looks up their hosts, refusing what is not on the public internet. `Fetcher` gets a document from an address that someone else chose |
 | `process` | Waits for the signals to reload and to stop |
-| `testing` | A stationmaster for the tests of components, and a stand-in for any server that they follow; needs the feature `testing` |
+| `testing` | A stationmaster for the tests of components, a stand-in for any server that they follow, and a provider where users of applications sign in; needs the feature `testing` |
 | `live` | Holds a value that a reload can replace while it is being read |
 | `tenant` | Names and addresses what belongs to a tenant: `shop/resize`, `/tenants/shop/functions/resize`. Says which names something new can have |
 
